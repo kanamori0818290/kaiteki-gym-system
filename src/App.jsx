@@ -4,7 +4,6 @@ import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken, 
 import { getFirestore, collection, addDoc, onSnapshot, deleteDoc, doc, updateDoc, writeBatch, setDoc } from 'firebase/firestore';
 
 // --- アイコン設定 (FontAwesome) ---
-// ※プレビュー環境でもアイコンが表示されるように、動的にCSSを読み込む処理をApp内で実行します
 const Calendar = ({className}) => <i className={`fas fa-calendar-alt ${className||''}`}></i>;
 const FileText = ({className}) => <i className={`fas fa-file-alt ${className||''}`}></i>;
 const CheckSquare = ({className}) => <i className={`fas fa-check-square ${className||''}`}></i>;
@@ -56,7 +55,6 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
 const appId = 'kaiteki-gym-production-v2';
-const ADMIN_CC_EMAIL = "MCJP-DG-RIX_TOYAMA_TAIIKUKAN@mchcgr.com";
 
 const equipmentForAll = [
   'バドミントン用器具（ポール・ネット）', 'ビーチボールバレー用器具（ポール・ネット・審判台）',
@@ -84,11 +82,22 @@ const RESOURCES = [
   { id: '多目的室', name: '多目的室', type: '多目的室' },
 ];
 
+const WEEKDAY_LABELS = ['日', '月', '火', '水', '木', '金', '土'];
+
+// --- 日付・時間ヘルパー ---
 const formatDateStr = (date) => {
   if (!date || isNaN(date.getTime())) return '';
   const y = date.getFullYear(); const m = String(date.getMonth() + 1).padStart(2, '0'); const d = String(date.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
 };
+
+const parseLocalDate = (dateStr) => {
+  if (!dateStr) return null;
+  const parts = String(dateStr).split('-').map(Number);
+  if (parts.length !== 3 || parts.some(isNaN)) return null;
+  return new Date(parts[0], parts[1] - 1, parts[2]);
+};
+
 const getDaysInMonth = (year, month) => new Date(year, month, 0).getDate();
 const getFirstDayOfMonth = (year, month) => new Date(year, month - 1, 1).getDay();
 
@@ -96,13 +105,16 @@ const isTimeOverlapping = (start1, end1, start2, end2) => {
   if (!start1 || !end1 || !start2 || !end2) return false;
   return String(start1) < String(end2) && String(start2) < String(end1);
 };
+
 const calculateDurationMinutes = (start, end) => {
   if (!start || !end) return 0;
-  const [sH, sM] = String(start).split(':').map(Number); const [eH, eM] = String(end).split(':').map(Number);
+  const [sH, sM] = String(start).split(':').map(Number);
+  const [eH, eM] = String(end).split(':').map(Number);
+  if (isNaN(sH) || isNaN(sM) || isNaN(eH) || isNaN(eM)) return 0;
   return (eH * 60 + eM) - (sH * 60 + sM);
 };
 
-// --- 祝日計算 ---
+// --- 祝日・営業時間ヘルパー ---
 const getSpringEquinox = (year) => year <= 2099 ? Math.floor(20.8431 + 0.242194 * (year - 1980) - Math.floor((year - 1980) / 4)) : 20;
 const getAutumnEquinox = (year) => year <= 2099 ? Math.floor(23.2488 + 0.242194 * (year - 1980) - Math.floor((year - 1980) / 4)) : 23;
 const getNthMonday = (year, month, n) => {
@@ -138,16 +150,53 @@ const isHoliday = (dateStr) => {
   return getHolidaysMemoized(year).includes(String(dateStr));
 };
 
+const isWeekendOrHoliday = (dateStr) => {
+  const d = parseLocalDate(dateStr);
+  if (!d) return false;
+  const day = d.getDay();
+  if (day === 0 || day === 6) return true;
+  return isHoliday(dateStr);
+};
+
+const getOperatingHoursForDate = (dateStr, operatingHours) => {
+  const weekdayStart = '08:30';
+  const weekdayEnd = '21:00';
+  if (isWeekendOrHoliday(dateStr)) {
+    return {
+      open: operatingHours?.holidayStartTime || '08:30',
+      close: operatingHours?.holidayEndTime || '21:00',
+      isHolidayType: true
+    };
+  }
+  return { open: weekdayStart, close: weekdayEnd, isHolidayType: false };
+};
+
+// --- ペナルティ・月間枠消費の統一ロジック ---
 const isPenaltyTarget = (res) => {
   if (!res || !res.createdAt || !res.date) return false;
   const now = new Date();
   const createdAt = new Date(res.createdAt);
   if (now.getTime() - createdAt.getTime() <= 60 * 60 * 1000) return false;
   const todayZero = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const resDateParts = String(res.date || "").split('-');
-  if (resDateParts.length !== 3) return false;
-  const resDateZero = new Date(resDateParts[0], resDateParts[1] - 1, resDateParts[2]);
+  const resDateZero = parseLocalDate(res.date);
+  if (!resDateZero) return false;
   return Math.floor((resDateZero - todayZero) / 86400000) <= 0;
+};
+
+// 全画面で統一した月間枠消費の判定関数
+const isQuotaConsuming = (res) => {
+  if (!res) return false;
+  if (res.status !== 'cancelled') return true;
+  if (res.quotaReturned === true) return false;
+  if (
+    res.cancelReason === '災害等による特例免除' ||
+    res.cancelReason === '免除・枠戻し' ||
+    res.cancelReason === '前日までの通常キャンセル'
+  ) {
+    return false;
+  }
+  // 当日キャンセル（ペナルティ対象）や管理者の「取消(枠消費)」は枠を消費したままにする
+  return true;
 };
 
 // --- サブコンポーネント ---
@@ -178,7 +227,7 @@ function InputField({ label, value, onChange, placeholder, type = "text" }) {
   );
 }
 
-function TimeGridSelector({ selectedDate, reservations, closedDays = [], currentStartTime, currentEndTime, currentFacilities, currentCourts, isAdmin, onSelectionChange }) {
+function TimeGridSelector({ selectedDate, reservations, closedDays = [], operatingHours, currentStartTime, currentEndTime, currentFacilities, currentCourts, isAdmin, onSelectionChange }) {
   const [dragStart, setDragStart] = useState(null);
   const [dragCurrent, setDragCurrent] = useState(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -186,9 +235,12 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], current
   const occupiedMap = useMemo(() => {
     const map = {};
     const dayClosedEvents = closedDays.filter(cd => cd.date === selectedDate);
+    const { open, close } = getOperatingHoursForDate(selectedDate, operatingHours);
+
     RESOURCES.forEach((res, rIndex) => {
       TIME_SLOTS.forEach((t, cIndex) => {
         const start = t; const end = END_TIMES[cIndex];
+        const isOutsideHours = start < open || end > close;
         const isClosedSlot = dayClosedEvents.some(cd => {
           if (!cd.startTime || !cd.endTime) return true;
           return isTimeOverlapping(start, end, cd.startTime, cd.endTime);
@@ -200,13 +252,14 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], current
           if (res.type === '多目的室' && String(r.place||"").includes('多目的室')) return true;
           return false;
         });
-        if (isClosedSlot) map[`${rIndex}-${cIndex}`] = 'closed';
+        if (isOutsideHours) map[`${rIndex}-${cIndex}`] = 'outside';
+        else if (isClosedSlot) map[`${rIndex}-${cIndex}`] = 'closed';
         else if (isOccupiedByRes) map[`${rIndex}-${cIndex}`] = 'occupied';
         else map[`${rIndex}-${cIndex}`] = false;
       });
     });
     return map;
-  }, [selectedDate, reservations, closedDays]);
+  }, [selectedDate, reservations, closedDays, operatingHours]);
 
   const dragRect = useMemo(() => {
     if (!isDragging || !dragStart || !dragCurrent) return null;
@@ -217,7 +270,7 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], current
     let conflict = false;
     for (let r = minR; r <= maxR; r++) {
       for (let c = minC; c <= maxC; c++) {
-        if (occupiedMap[`${r}-${c}`] === 'occupied' || occupiedMap[`${r}-${c}`] === 'closed') { conflict = true; break; }
+        if (occupiedMap[`${r}-${c}`]) { conflict = true; break; }
       }
     }
     return { minR, maxR, minC, maxC, conflict };
@@ -258,7 +311,8 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], current
                 const status = occupiedMap[`${rIndex}-${cIndex}`];
                 let cellClass = "border-b border-r border-gray-100 p-0 h-8 transition-colors ";
                 
-                if (status === 'closed') cellClass += "bg-red-50 bg-[repeating-linear-gradient(45deg,transparent,transparent_4px,rgba(239,68,68,0.2)_4px,rgba(239,68,68,0.2)_8px)] cursor-not-allowed ";
+                if (status === 'outside') cellClass += "bg-slate-200 bg-[repeating-linear-gradient(-45deg,transparent,transparent_4px,rgba(71,85,105,0.18)_4px,rgba(71,85,105,0.18)_8px)] cursor-not-allowed ";
+                else if (status === 'closed') cellClass += "bg-red-50 bg-[repeating-linear-gradient(45deg,transparent,transparent_4px,rgba(239,68,68,0.2)_4px,rgba(239,68,68,0.2)_8px)] cursor-not-allowed ";
                 else if (status === 'occupied') cellClass += "bg-[repeating-linear-gradient(45deg,transparent,transparent_4px,rgba(0,0,0,0.05)_4px,rgba(0,0,0,0.05)_8px)] bg-gray-200 cursor-not-allowed ";
                 else cellClass += "cursor-crosshair hover:bg-blue-50 ";
 
@@ -271,7 +325,7 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], current
                   if (isSelected) cellClass += "bg-blue-600 shadow-inner ";
                 }
                 return (
-                  <td key={t} className={cellClass} onMouseDown={() => handleMouseDown(rIndex, cIndex, status)} onMouseEnter={() => handleMouseEnter(rIndex, cIndex)}>
+                  <td key={t} title={status === 'outside' ? '営業時間外' : status === 'closed' ? '休館・制限時間帯' : status === 'occupied' ? '予約済み' : `${t}〜${END_TIMES[cIndex]}`} className={cellClass} onMouseDown={() => handleMouseDown(rIndex, cIndex, status)} onMouseEnter={() => handleMouseEnter(rIndex, cIndex)}>
                       <div className="w-full h-full"></div>
                   </td>
                 );
@@ -284,7 +338,88 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], current
   );
 }
 
-function EditReservationModal({ reservation, groups, allReservations, isAdmin, onClose, onSuccess }) {
+// --- 提案D：パスワード任意変更モーダル ---
+function ChangePasswordModal({ loggedInGroup, onClose, onSuccess }) {
+  const [currentPass, setCurrentPass] = useState('');
+  const [newPass, setNewPass] = useState('');
+  const [confirmPass, setConfirmPass] = useState('');
+  const [showPass, setShowPass] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    const expectedCurrent = loggedInGroup?.password || 'kaiteki-user';
+    if (currentPass !== expectedCurrent) {
+      return alert('現在のパスワードが正しくありません。');
+    }
+    if (newPass.length < 6) {
+      return alert('新しいパスワードは6文字以上で設定してください。');
+    }
+    if (newPass === 'kaiteki-user') {
+      return alert('初期パスワード（kaiteki-user）以外のパスワードを設定してください。');
+    }
+    if (newPass !== confirmPass) {
+      return alert('新しいパスワードと確認用パスワードが一致しません。');
+    }
+
+    setIsSubmitting(true);
+    try {
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', loggedInGroup.id), {
+        password: newPass
+      });
+      onSuccess('パスワードを変更しました');
+    } catch (err) {
+      console.error(err);
+      alert('パスワードの変更に失敗しました。');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4 backdrop-blur-sm animate-in fade-in">
+      <div className="bg-white p-6 md:p-8 rounded-3xl shadow-2xl w-full max-w-md space-y-6">
+        <div className="flex justify-between items-start">
+          <div>
+            <h3 className="text-xl font-black text-blue-900 flex items-center"><KeyRound className="mr-2 text-blue-500 w-5 h-5" /> パスワードの変更</h3>
+            <p className="text-xs font-bold text-gray-500 mt-1">{loggedInGroup?.name} ({loggedInGroup?.authId})</p>
+          </div>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 bg-gray-100 p-2 rounded-full"><X className="w-5 h-5" /></button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="space-y-1">
+            <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest px-1">現在のパスワード</label>
+            <input type={showPass ? 'text' : 'password'} required value={currentPass} onChange={e => setCurrentPass(e.target.value)} className="w-full bg-gray-50 border-2 border-gray-100 focus:border-blue-500 focus:bg-white p-3 rounded-xl font-bold outline-none" />
+          </div>
+          <div className="space-y-1">
+            <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest px-1">新しいパスワード（6文字以上）</label>
+            <input type={showPass ? 'text' : 'password'} required value={newPass} onChange={e => setNewPass(e.target.value)} className="w-full bg-gray-50 border-2 border-gray-100 focus:border-blue-500 focus:bg-white p-3 rounded-xl font-bold outline-none" />
+          </div>
+          <div className="space-y-1">
+            <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest px-1">新しいパスワード（確認用）</label>
+            <input type={showPass ? 'text' : 'password'} required value={confirmPass} onChange={e => setConfirmPass(e.target.value)} className="w-full bg-gray-50 border-2 border-gray-100 focus:border-blue-500 focus:bg-white p-3 rounded-xl font-bold outline-none" />
+          </div>
+
+          <label className="flex items-center gap-2 text-xs font-bold text-gray-500 cursor-pointer select-none pt-1">
+            <input type="checkbox" checked={showPass} onChange={e => setShowPass(e.target.checked)} className="rounded text-blue-600" />
+            パスワードを表示する
+          </label>
+
+          <div className="flex gap-3 pt-2">
+            <button type="button" onClick={onClose} disabled={isSubmitting} className="flex-1 py-3 font-bold text-gray-500 bg-gray-100 hover:bg-gray-200 rounded-xl transition-colors">キャンセル</button>
+            <button type="submit" disabled={isSubmitting} className="flex-1 bg-blue-600 text-white py-3 rounded-xl font-bold hover:bg-blue-700 shadow-md flex items-center justify-center">
+              {isSubmitting ? <Loader2 className="w-5 h-5 animate-spin" /> : '変更する'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+// --- 予約編集モーダル（🔴①休館時間チェック＆②営業時間外チェック対応） ---
+function EditReservationModal({ reservation, groups, allReservations, closedDays, operatingHours, isAdmin, onClose, onSuccess }) {
   const [startTime, setStartTime] = useState(reservation.startTime || '');
   const [endTime, setEndTime] = useState(reservation.endTime || '');
   const initialFacilities = [];
@@ -316,10 +451,14 @@ function EditReservationModal({ reservation, groups, allReservations, isAdmin, o
   };
 
   const handleUpdate = async () => {
+    const todayStr = formatDateStr(new Date());
+    if (!isAdmin && String(reservation.date || "") < todayStr) {
+      return alert("過去の日付の予約は変更できません。");
+    }
     if (!startTime || !endTime) return alert("時間を指定してください。");
+    if (String(startTime) >= String(endTime)) return alert("終了時間は開始時間より後に設定してください。");
     if (facilities.length === 0) return alert("利用する施設を選択してください。");
     if (facilities.includes('体育館') && courts.length === 0) return alert("コートを選んでください。");
-    if (String(startTime) >= String(endTime)) return alert("終了時間は開始時間より後に設定してください。");
     if (!isAdmin && facilities.includes('体育館') && courts.length > 3) return alert("体育館の利用は最大3面までです。4面以上は原則禁止されています。");
 
     if (facilities.includes('体育館') && courts.some(c => occupiedCourts.includes(c))) return alert(`指定のコートは既に予約されています。時間を変更してください。`);
@@ -331,6 +470,42 @@ function EditReservationModal({ reservation, groups, allReservations, isAdmin, o
     const groupData = groups.find(g => g.id === reservation.groupId);
     if (!groupData) return alert("団体データが見つかりません");
 
+    let requiresAdminOverride = false;
+    let overrideMsgs = [];
+
+    // 営業時間外チェック
+    const { open, close, isHolidayType } = getOperatingHoursForDate(reservation.date, operatingHours);
+    if (String(startTime) < open || String(endTime) > close) {
+      overrideMsgs.push(`・${isHolidayType ? '土日・祝日' : '平日'}の利用可能時間（${open}〜${close}）外です。`);
+      requiresAdminOverride = true;
+    }
+
+    // 休館日・一部休館時間帯チェック
+    const dayClosures = closedDays.filter(cd => cd.date === reservation.date);
+    for (const cd of dayClosures) {
+      if (!cd.startTime || !cd.endTime) {
+        overrideMsgs.push(`・${reservation.date} は終日休館日です（${cd.reason || '理由未設定'}）。`);
+        requiresAdminOverride = true;
+      } else if (isTimeOverlapping(startTime, endTime, cd.startTime, cd.endTime)) {
+        overrideMsgs.push(`・${cd.startTime}〜${cd.endTime} は休館・制限時間帯です（${cd.reason || 'メンテナンス等'}）。`);
+        requiresAdminOverride = true;
+      }
+    }
+
+    // 保有期間チェック
+    const now = new Date();
+    let baseMonthDate = new Date(now.getFullYear(), now.getMonth(), 1);
+    if (now.getDate() === 1 && now.getHours() < 12) baseMonthDate.setMonth(baseMonthDate.getMonth() - 1);
+    const getEndOfMonth = (base, addMonths) => new Date(base.getFullYear(), base.getMonth() + addMonths + 1, 0, 23, 59, 59);
+    const targetDateObj = parseLocalDate(reservation.date);
+    
+    if (targetDateObj) {
+      if (groupData.type === 'mcc' && targetDateObj > getEndOfMonth(baseMonthDate, 11)) { overrideMsgs.push(`・会社の部活の予約可能期間（1年分保有）を超えています。`); requiresAdminOverride = true; }
+      else if (groupData.type === 'employee' && targetDateObj > getEndOfMonth(baseMonthDate, 5)) { overrideMsgs.push(`・従業員の予約可能期間（6ヶ月分保有）を超えています。`); requiresAdminOverride = true; }
+      else if (groupData.type === 'external' && targetDateObj > getEndOfMonth(baseMonthDate, 2)) { overrideMsgs.push(`・一般・団体の予約可能期間（3ヶ月分保有）を超えています。`); requiresAdminOverride = true; }
+    }
+
+    // 月間利用枠チェック（統一ロジック）
     const limitType = groupData.limitType || (groupData.isExemptFromLimit ? 'unlimited' : '20');
     const isExempt = limitType === 'unlimited';
     const limitMinutes = limitType === '30' ? 30 * 60 : 20 * 60;
@@ -340,24 +515,10 @@ function EditReservationModal({ reservation, groups, allReservations, isAdmin, o
     let currentTotalMinutes = 0;
     const existingResInMonth = allReservations.filter(r => r.groupId === reservation.groupId && String(r.date || "").startsWith(monthStr) && r.id !== reservation.id);
     existingResInMonth.forEach(r => {
-      const isExemptCancel = r.status === 'cancelled' && (r.cancelReason === '災害等による特例免除' || r.cancelReason === '免除・枠戻し');
-      if (r.status !== 'cancelled' || (r.status === 'cancelled' && !isExemptCancel)) {
+      if (isQuotaConsuming(r)) {
         currentTotalMinutes += calculateDurationMinutes(r.startTime, r.endTime);
       }
     });
-
-    let requiresAdminOverride = false;
-    let overrideMsgs = [];
-    const now = new Date();
-    let baseMonthDate = new Date(now.getFullYear(), now.getMonth(), 1);
-    if (now.getDate() === 1 && now.getHours() < 12) baseMonthDate.setMonth(baseMonthDate.getMonth() - 1);
-    const getEndOfMonth = (base, addMonths) => new Date(base.getFullYear(), base.getMonth() + addMonths + 1, 0, 23, 59, 59);
-    const targetDateObj = new Date(String(reservation.date));
-    
-    // 保有期間ルール（部活：1年=11ヶ月先、社内：6ヶ月=5ヶ月先、社外：3ヶ月=2ヶ月先）
-    if (groupData.type === 'mcc' && targetDateObj > getEndOfMonth(baseMonthDate, 11)) { overrideMsgs.push(`・会社の部活の予約可能期間（1年分保有）を超えています。`); requiresAdminOverride = true; }
-    else if (groupData.type === 'employee' && targetDateObj > getEndOfMonth(baseMonthDate, 5)) { overrideMsgs.push(`・従業員の予約可能期間（6ヶ月分保有）を超えています。`); requiresAdminOverride = true; }
-    else if (groupData.type === 'external' && targetDateObj > getEndOfMonth(baseMonthDate, 2)) { overrideMsgs.push(`・一般・団体の予約可能期間（3ヶ月分保有）を超えています。`); requiresAdminOverride = true; }
 
     if (!isExempt && currentTotalMinutes + newMinutes > limitMinutes) {
       overrideMsgs.push(`・月間予約上限（${limitMinutes/60}時間）を超過します。`);
@@ -366,8 +527,10 @@ function EditReservationModal({ reservation, groups, allReservations, isAdmin, o
 
     if (requiresAdminOverride) {
       if (isAdmin) {
-        if (!window.confirm("【管理者特権】\n" + overrideMsgs.join('\n') + "\n無視して変更しますか？")) return;
-      } else { return alert("予約エラー：\n" + overrideMsgs.join('\n')); }
+        if (!window.confirm("【管理者特権】以下の制限に抵触しています：\n" + overrideMsgs.join('\n') + "\n\n無視して変更しますか？")) return;
+      } else {
+        return alert("予約変更エラー：\n" + overrideMsgs.join('\n'));
+      }
     }
 
     setIsSubmitting(true);
@@ -378,6 +541,8 @@ function EditReservationModal({ reservation, groups, allReservations, isAdmin, o
     finally { setIsSubmitting(false); }
   };
 
+  const { open, close } = getOperatingHoursForDate(reservation.date, operatingHours);
+
   return (
     <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4 backdrop-blur-sm animate-in fade-in">
       <div className="bg-white p-6 md:p-8 rounded-3xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto space-y-6">
@@ -385,7 +550,10 @@ function EditReservationModal({ reservation, groups, allReservations, isAdmin, o
           <div><h3 className="text-xl font-black text-blue-900 flex items-center"><Edit2 className="mr-2 text-blue-500 w-5 h-5"/> 予約内容の変更</h3><p className="text-sm font-bold text-gray-500 mt-1">{reservation.name}</p></div>
           <button onClick={onClose} className="text-gray-400 hover:text-gray-600 bg-gray-100 p-2 rounded-full"><X className="w-5 h-5"/></button>
         </div>
-        <div className="bg-blue-50 p-4 rounded-xl border border-blue-100 text-sm font-bold text-blue-800">対象日: {reservation.date}</div>
+        <div className="bg-blue-50 p-4 rounded-xl border border-blue-100 text-sm font-bold text-blue-800 flex justify-between items-center">
+          <span>対象日: {reservation.date}</span>
+          <span className="text-xs bg-white px-2 py-1 rounded border border-blue-200">利用可能 {open}〜{close}</span>
+        </div>
         <div className="space-y-4">
           <div className="grid grid-cols-2 gap-4">
             <div className="space-y-2"><label className="text-[10px] font-bold text-gray-500 uppercase px-1">開始時間</label><input type="time" step="600" value={startTime} onChange={e=>setStartTime(e.target.value)} className="bg-gray-50 p-3 rounded-xl w-full text-center text-lg font-bold border-2 border-transparent focus:border-blue-500 outline-none" /></div>
@@ -436,17 +604,20 @@ function EditReservationModal({ reservation, groups, allReservations, isAdmin, o
   );
 }
 
+// --- メインアプリケーション ---
 export default function App() {
   const [isPortalAuthorized, setIsPortalAuthorized] = useState(false);
   const [activeTab, setActiveTab] = useState('calendar');
   const [toastMessage, setToastMessage] = useState(null);
   const [preSelectedDate, setPreSelectedDate] = useState('');
   const [showLoginModal, setShowLoginModal] = useState(false);
+  const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
   const [emailInput, setEmailInput] = useState('');
   const [passInput, setPassInput] = useState('');
   const [portalIdInput, setPortalIdInput] = useState('');
   const [portalPassInput, setPortalPassInput] = useState('');
-  const [loggedInGroup, setLoggedInGroup] = useState(null);
+  // 🔴④ 常に最新の団体データ（ペナルティ回数等）を参照するためIDのみ保持し、groupsから導出
+  const [loggedInGroupId, setLoggedInGroupId] = useState(null);
   const [requirePasswordChange, setRequirePasswordChange] = useState(false);
   const [newPassword, setNewPassword] = useState('');
   const [newPasswordConfirm, setNewPasswordConfirm] = useState('');
@@ -460,6 +631,7 @@ export default function App() {
   const [reports, setReports] = useState([]); 
   const [announcementText, setAnnouncementText] = useState(''); 
   const [penaltySettings, setPenaltySettings] = useState({ secondPenaltyDays: 30 });
+  const [operatingHours, setOperatingHours] = useState({ holidayStartTime: '08:30', holidayEndTime: '21:00' });
   const [isLoading, setIsLoading] = useState(true);
   const [editingReservation, setEditingReservation] = useState(null);
   const [loginAttempts, setLoginAttempts] = useState(0);
@@ -467,7 +639,12 @@ export default function App() {
   const [remainingLockTime, setRemainingLockTime] = useState(0);
   const MAX_ATTEMPTS = 5; const LOCKOUT_DURATION = 5 * 60 * 1000; 
 
-  // ★ 追加: アイコンを動的に読み込む
+  const loggedInGroup = useMemo(() => {
+    if (!loggedInGroupId) return null;
+    return groups.find(g => g.id === loggedInGroupId) || null;
+  }, [groups, loggedInGroupId]);
+
+  // FontAwesome CDN 動的読み込み
   useEffect(() => {
     const linkId = 'font-awesome-cdn';
     if (!document.getElementById(linkId)) {
@@ -524,7 +701,7 @@ export default function App() {
       setGroups(data.sort((a,b) => String(a.name || "").localeCompare(String(b.name || ""), 'ja')));
     }, (err) => console.error(err));
 
-    let unsubRes = () => {}; let unsubClosed = () => {}; let unsubReports = () => {}; let unsubAnnounce = () => {}; let unsubPenSettings = () => {};
+    let unsubRes = () => {}; let unsubClosed = () => {}; let unsubReports = () => {}; let unsubAnnounce = () => {}; let unsubPenSettings = () => {}; let unsubOpHours = () => {};
     if (isAdmin || isPortalAuthorized) {
       const resRef = collection(db, 'artifacts', appId, 'public', 'data', 'reservations');
       unsubRes = onSnapshot(resRef, (snapshot) => {
@@ -550,11 +727,22 @@ export default function App() {
 
       const penSettingsRef = doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'penalty');
       unsubPenSettings = onSnapshot(penSettingsRef, (docSnap) => {
-        if (docSnap.exists()) setPenaltySettings({ secondPenaltyDays: docSnap.data().secondPenaltyDays || 30 });
+        if (docSnap.exists()) setPenaltySettings({ secondPenaltyDays: docSnap.data().secondPenaltyDays ?? 30 });
+      }, (err) => console.error(err));
+
+      const opHoursRef = doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'operating_hours');
+      unsubOpHours = onSnapshot(opHoursRef, (docSnap) => {
+        if (docSnap.exists()) {
+          const d = docSnap.data();
+          setOperatingHours({
+            holidayStartTime: d.holidayStartTime || '08:30',
+            holidayEndTime: d.holidayEndTime || '21:00'
+          });
+        }
       }, (err) => console.error(err));
     } else { setIsLoading(false); clearTimeout(fallbackTimer); }
 
-    return () => { clearTimeout(fallbackTimer); unsubGroups(); unsubRes(); unsubClosed(); unsubReports(); unsubAnnounce(); unsubPenSettings(); };
+    return () => { clearTimeout(fallbackTimer); unsubGroups(); unsubRes(); unsubClosed(); unsubReports(); unsubAnnounce(); unsubPenSettings(); unsubOpHours(); };
   }, [user, isAdmin, isPortalAuthorized]);
 
   const showToast = (msg) => { setToastMessage(msg); setTimeout(() => setToastMessage(null), 3000); };
@@ -564,7 +752,7 @@ export default function App() {
     if (lockoutUntil && lockoutUntil > Date.now()) return;
     const group = groups.find(g => String(g.authId || "").trim().toUpperCase() === portalIdInput.trim().toUpperCase() && (g.password === portalPassInput || (!g.password && portalPassInput === 'kaiteki-user')));
     if (group) {
-      setLoggedInGroup(group); setLoginAttempts(0); setLockoutUntil(null); localStorage.removeItem('gym_login_attempts'); localStorage.removeItem('gym_lockout_until');
+      setLoggedInGroupId(group.id); setLoginAttempts(0); setLockoutUntil(null); localStorage.removeItem('gym_login_attempts'); localStorage.removeItem('gym_lockout_until');
       if (group.password === 'kaiteki-user' || !group.password) { setRequirePasswordChange(true); } 
       else { setIsPortalAuthorized(true); setPortalPassInput(''); }
     } else {
@@ -578,6 +766,7 @@ export default function App() {
 
   const handlePasswordChange = async (e) => {
     e.preventDefault();
+    if (!loggedInGroup) return;
     if (newPassword !== newPasswordConfirm) return alert('新しいパスワードと確認用パスワードが一致しません。');
     if (newPassword.length < 6) return alert('パスワードは6文字以上で設定してください。');
     if (newPassword === 'kaiteki-user') return alert('初期パスワード以外のパスワードを設定してください。');
@@ -592,54 +781,73 @@ export default function App() {
     e.preventDefault();
     try {
       await signInWithEmailAndPassword(auth, emailInput, passInput);
-      setShowLoginModal(false); setEmailInput(''); setPassInput(''); setActiveTab('admin'); setIsPortalAuthorized(true); setLoggedInGroup(null); showToast('管理者としてログインしました');
+      setShowLoginModal(false); setEmailInput(''); setPassInput(''); setActiveTab('admin'); setIsPortalAuthorized(true); setLoggedInGroupId(null); showToast('管理者としてログインしました');
     } catch (error) {
       if (passInput === "admin" || (emailInput === "admin@example.com" && passInput === "admin")) {
-        setShowLoginModal(false); setEmailInput(''); setPassInput(''); setActiveTab('admin'); setIsAdminMode(true); setIsPortalAuthorized(true); setLoggedInGroup(null); showToast('管理者としてログインしました（簡易認証）');
+        setShowLoginModal(false); setEmailInput(''); setPassInput(''); setActiveTab('admin'); setIsAdminMode(true); setIsPortalAuthorized(true); setLoggedInGroupId(null); showToast('管理者としてログインしました（簡易認証）');
       } else { alert('メールアドレスまたはパスワードが正しくありません。'); }
     }
   };
 
   const handleAdminLogout = async () => {
     try { await signOut(auth); await signInAnonymously(auth); } catch (error) { console.error(error); } 
-    finally { setIsAdminMode(false); setActiveTab('calendar'); setIsPortalAuthorized(false); setLoggedInGroup(null); showToast('ログアウトしました'); }
+    finally { setIsAdminMode(false); setActiveTab('calendar'); setIsPortalAuthorized(false); setLoggedInGroupId(null); showToast('ログアウトしました'); }
   };
 
   const handleCalendarDelete = async (targetRes) => {
+    const todayStr = formatDateStr(new Date());
     if (!isAdmin && targetRes.groupId !== loggedInGroup?.id) return alert("他の団体の予約はキャンセルできません。");
-    const willPenalty = isPenaltyTarget(targetRes); let isExemptChecked = false;
+    if (!isAdmin && String(targetRes.date || "") < todayStr) return alert("過去の日付の予約はキャンセルできません。");
+
+    const willPenalty = isPenaltyTarget(targetRes);
+    let isExemptChecked = false;
 
     if (willPenalty) {
       if (isAdmin) {
         if (!window.confirm("【警告：ペナルティ対象期間のキャンセルです】\n\nこの予約を取り消しますか？")) return;
-        isExemptChecked = window.confirm("このキャンセルを災害等による「特例免除（ペナルティなし）」扱いにしますか？\n\n・「OK」を選ぶと免除されます\n・「キャンセル」を選ぶとペナルティが付与されます");
+        isExemptChecked = window.confirm("このキャンセルを災害等による「特例免除（ペナルティなし・枠戻し）」扱いにしますか？\n\n・「OK」を選ぶと免除されます\n・「キャンセル」を選ぶとペナルティが付与されます");
       } else {
-        if (!window.confirm("【警告：ペナルティ対象のキャンセルです】\n\nこのキャンセルは当日・無断キャンセルのため、ペナルティ（予約停止）の対象となります。\n本当にキャンセルを実行しますか？")) return;
+        if (!window.confirm("【警告：ペナルティ対象のキャンセルです】\n\nこのキャンセルは当日・無断キャンセルのため、ペナルティ（予約停止）および月間枠消費の対象となります。\n本当にキャンセルを実行しますか？")) return;
       }
-    } else { if (!window.confirm(`【${targetRes.name}】の予約を取り消しますか？`)) return; }
+    } else {
+      if (!window.confirm(`【${targetRes.name}】の予約を取り消しますか？\n（※前日までの通常キャンセルのため、月間利用枠は戻ります）`)) return;
+    }
 
     try {
       const batch = writeBatch(db);
       const resRef = doc(db, 'artifacts', appId, 'public', 'data', 'reservations', targetRes.id);
-      batch.update(resRef, { status: 'cancelled', cancelReason: isExemptChecked ? '災害等による特例免除' : '自己都合(カレンダーから)' });
+      const returnQuota = !willPenalty || isExemptChecked;
+      const reason = isExemptChecked
+        ? '災害等による特例免除'
+        : (!willPenalty ? '前日までの通常キャンセル' : '当日キャンセル(カレンダーから)');
+
+      batch.update(resRef, { status: 'cancelled', cancelReason: reason, quotaReturned: returnQuota });
 
       if (willPenalty && !isExemptChecked) {
         const targetGroup = groups.find(g => g.id === targetRes.groupId);
         if (targetGroup) {
           const groupRef = doc(db, 'artifacts', appId, 'public', 'data', 'groups', targetGroup.id);
-          const currentCount = targetGroup.penaltyCount || 0; const newCount = currentCount + 1;
+          const currentCount = targetGroup.penaltyCount || 0;
+          const newCount = currentCount + 1;
           let pDays = newCount === 1 ? 0 : (penaltySettings.secondPenaltyDays || 30);
-          let pUntil = targetGroup.penaltyUntil;
-          if (pDays > 0) { const untilDate = new Date(); untilDate.setDate(untilDate.getDate() + pDays); pUntil = untilDate.toISOString(); }
+          let pUntil = targetGroup.penaltyUntil || null;
+          if (pDays > 0) {
+            const untilDate = new Date();
+            untilDate.setDate(untilDate.getDate() + pDays);
+            pUntil = untilDate.toISOString();
+          }
           batch.update(groupRef, { penaltyCount: newCount, penaltyUntil: pUntil });
         }
       }
-      await batch.commit(); showToast('予約を取り消しました');
+      await batch.commit();
+      showToast('予約を取り消しました');
     } catch (err) { alert("削除に失敗しました。"); }
   };
 
   const handleCalendarEdit = (targetRes) => {
+    const todayStr = formatDateStr(new Date());
     if (!isAdmin && targetRes.groupId !== loggedInGroup?.id) return alert("他の団体の予約は変更できません。");
+    if (!isAdmin && String(targetRes.date || "") < todayStr) return alert("過去の日付の予約は変更できません。");
     setEditingReservation(targetRes);
   };
 
@@ -673,7 +881,7 @@ export default function App() {
                  <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest block text-left px-4">新しいパスワード (確認用)</label>
                  <input type={showPassword ? "text" : "password"} required value={newPasswordConfirm} onChange={e => setNewPasswordConfirm(e.target.value)} className="w-full bg-gray-50 border-4 border-transparent focus:border-blue-500 focus:bg-white p-4 rounded-[2rem] text-center text-xl tracking-[0.3em] outline-none transition-all shadow-inner" />
                </div>
-               <div className="pt-2"><button type="submit" className="w-full bg-blue-600 text-white py-5 rounded-[2rem] font-black text-xl hover:bg-blue-700 shadow-xl transition-all active:scale-95">変更してシステムに入る</button><button type="button" onClick={() => {setRequirePasswordChange(false); setLoggedInGroup(null);}} className="mt-4 text-sm font-bold text-gray-400 hover:text-gray-600 transition-colors">キャンセルして戻る</button></div>
+               <div className="pt-2"><button type="submit" className="w-full bg-blue-600 text-white py-5 rounded-[2rem] font-black text-xl hover:bg-blue-700 shadow-xl transition-all active:scale-95">変更してシステムに入る</button><button type="button" onClick={() => {setRequirePasswordChange(false); setLoggedInGroupId(null);}} className="mt-4 text-sm font-bold text-gray-400 hover:text-gray-600 transition-colors">キャンセルして戻る</button></div>
              </form>
           ) : isLocked ? (
              <div className="bg-red-50 p-6 rounded-2xl border-2 border-red-200 space-y-3 animate-in fade-in">
@@ -720,12 +928,21 @@ export default function App() {
           <div className="flex items-center space-x-3 mb-2 sm:mb-0">
             <Building className="w-8 h-8 text-blue-200" />
             <div>
-              <div className="flex items-center">
-                <h1 className="text-xl font-bold tracking-tight mr-3 font-bold select-none cursor-default" onDoubleClick={() => !isAdmin && setShowLoginModal(true)}>KAITEKIケミカル体育館</h1>
+              <div className="flex items-center flex-wrap gap-y-1">
+                <h1 className="text-xl font-bold tracking-tight mr-3 select-none cursor-default" onDoubleClick={() => !isAdmin && setShowLoginModal(true)}>KAITEKIケミカル体育館</h1>
                 {isAdmin ? (
                   <div className="flex items-center gap-2"><span className="bg-yellow-400 text-yellow-900 text-[10px] px-2 py-0.5 rounded-full font-black">管理者</span><button onClick={handleAdminLogout} className="flex items-center text-[10px] bg-gray-200 text-gray-700 px-3 py-1 rounded-full font-bold hover:bg-gray-300 shadow-sm"><LogOut className="w-3 h-3 mr-1" />ログアウト</button></div>
                 ) : isPortalAuthorized && loggedInGroup ? (
-                  <div className="flex items-center gap-2"><span className="bg-blue-100 text-blue-800 text-[10px] px-2 py-0.5 rounded-full font-black truncate max-w-[150px]">{loggedInGroup.name}</span><button onClick={() => {setIsPortalAuthorized(false); setLoggedInGroup(null); setRequirePasswordChange(false); setNewPassword(''); setNewPasswordConfirm('');}} className="flex items-center text-[10px] bg-white/20 text-white px-3 py-1 rounded-full font-bold hover:bg-white/30 shadow-sm"><LogOut className="w-3 h-3 mr-1" />ログアウト</button></div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="bg-blue-100 text-blue-800 text-[10px] px-2 py-0.5 rounded-full font-black truncate max-w-[140px]">{loggedInGroup.name}</span>
+                    {/* 提案D：パスワード任意変更ボタン */}
+                    <button onClick={() => setShowChangePasswordModal(true)} className="flex items-center text-[10px] bg-white/15 text-blue-100 px-2.5 py-1 rounded-full font-bold hover:bg-white/25 shadow-sm" title="ログインパスワードを変更する">
+                      <KeyRound className="w-3 h-3 mr-1" />PASS変更
+                    </button>
+                    <button onClick={() => {setIsPortalAuthorized(false); setLoggedInGroupId(null); setRequirePasswordChange(false); setNewPassword(''); setNewPasswordConfirm('');}} className="flex items-center text-[10px] bg-white/20 text-white px-2.5 py-1 rounded-full font-bold hover:bg-white/30 shadow-sm">
+                      <LogOut className="w-3 h-3 mr-1" />ログアウト
+                    </button>
+                  </div>
                 ) : null}
               </div>
               <p className="text-[10px] text-blue-200 opacity-80 font-bold">三菱ケミカル / リックスビジネスパートナーズ㈱</p>
@@ -753,17 +970,18 @@ export default function App() {
                 <div><h4 className="text-sm font-black text-yellow-800 mb-1 tracking-tight">管理者からのお知らせ</h4><p className="text-sm text-yellow-900 whitespace-pre-wrap font-bold leading-relaxed">{announcementText}</p></div>
               </div>
             )}
-            {activeTab === 'calendar' && <CalendarView reservations={reservations} closedDays={closedDays} isAdmin={isAdmin} loggedInGroup={loggedInGroup} onEditClick={handleCalendarEdit} onDeleteClick={handleCalendarDelete} onReserveClick={(d) => {setPreSelectedDate(d); setActiveTab('reserve');}} />}
-            {activeTab === 'reserve' && <ReservationForm initialDate={preSelectedDate} reservations={reservations} closedDays={closedDays} groups={groups} user={user} loggedInGroup={loggedInGroup} isAdmin={isAdmin} onSuccess={(msg) => {showToast(msg || '予約が完了しました。'); setActiveTab('calendar');}} />}
-            {activeTab === 'cancel' && <CancelView reservations={reservations} groups={groups} penaltySettings={penaltySettings} isAdmin={isAdmin} loggedInGroup={loggedInGroup} onSuccess={() => { showToast('予約を取り消しました'); setActiveTab('calendar'); }} />}
+            {activeTab === 'calendar' && <CalendarView reservations={reservations} closedDays={closedDays} operatingHours={operatingHours} isAdmin={isAdmin} loggedInGroup={loggedInGroup} onEditClick={handleCalendarEdit} onDeleteClick={handleCalendarDelete} onReserveClick={(d) => {setPreSelectedDate(d); setActiveTab('reserve');}} />}
+            {activeTab === 'reserve' && <ReservationForm initialDate={preSelectedDate} reservations={reservations} closedDays={closedDays} operatingHours={operatingHours} groups={groups} user={user} loggedInGroup={loggedInGroup} isAdmin={isAdmin} onSuccess={(msg) => {showToast(msg || '予約が完了しました。'); setActiveTab('calendar');}} />}
+            {activeTab === 'cancel' && <CancelView reservations={reservations} groups={groups} penaltySettings={penaltySettings} isAdmin={isAdmin} loggedInGroup={loggedInGroup} onSuccess={(msg) => { showToast(msg || '予約を取り消しました'); setActiveTab('calendar'); }} />}
             {activeTab === 'report' && <ReportView groups={groups} user={user} isAdmin={isAdmin} loggedInGroup={loggedInGroup} onSuccess={(msg) => { showToast(msg); setActiveTab('calendar'); }} />}
-            {activeTab === 'rules' && <RulesView />}
-            {activeTab === 'admin' && isAdmin && <AdminDashboard reservations={reservations} closedDays={closedDays} groups={groups} reports={reports} currentAnnouncement={announcementText} penaltySettings={penaltySettings} onStatusUpdate={() => showToast('更新しました')} />}
+            {activeTab === 'rules' && <RulesView operatingHours={operatingHours} penaltySettings={penaltySettings} />}
+            {activeTab === 'admin' && isAdmin && <AdminDashboard reservations={reservations} closedDays={closedDays} groups={groups} reports={reports} currentAnnouncement={announcementText} penaltySettings={penaltySettings} operatingHours={operatingHours} onStatusUpdate={() => showToast('更新しました')} />}
           </div>
         )}
       </main>
 
-      {editingReservation && <EditReservationModal reservation={editingReservation} groups={groups} allReservations={reservations} isAdmin={isAdmin} onClose={() => setEditingReservation(null)} onSuccess={(msg) => { showToast(msg); setEditingReservation(null); }} />}
+      {editingReservation && <EditReservationModal reservation={editingReservation} groups={groups} allReservations={reservations} closedDays={closedDays} operatingHours={operatingHours} isAdmin={isAdmin} onClose={() => setEditingReservation(null)} onSuccess={(msg) => { showToast(msg); setEditingReservation(null); }} />}
+      {showChangePasswordModal && loggedInGroup && <ChangePasswordModal loggedInGroup={loggedInGroup} onClose={() => setShowChangePasswordModal(false)} onSuccess={(msg) => { showToast(msg); setShowChangePasswordModal(false); }} />}
       {toastMessage && (
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 bg-gray-900 text-white px-8 py-3 rounded-full shadow-2xl flex items-center space-x-3 animate-in slide-in-from-bottom-10 z-50 print:hidden"><CheckSquare className="w-5 h-5 text-green-400" /><span className="text-sm font-bold">{toastMessage}</span></div>
       )}
@@ -771,7 +989,8 @@ export default function App() {
   );
 }
 
-function CalendarView({ reservations, closedDays, isAdmin, loggedInGroup, onEditClick, onDeleteClick, onReserveClick }) {
+// --- 状況（カレンダー）画面 ---
+function CalendarView({ reservations, closedDays, operatingHours, isAdmin, loggedInGroup, onEditClick, onDeleteClick, onReserveClick }) {
   const [currentDate, setCurrentDate] = useState(new Date());
   const [selectedDateStr, setSelectedDateStr] = useState(formatDateStr(new Date()));
   const handlePrevMonth = () => setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() - 1, 1));
@@ -784,12 +1003,14 @@ function CalendarView({ reservations, closedDays, isAdmin, loggedInGroup, onEdit
   const blanks = Array.from({ length: firstDay }, (_, i) => i);
   const days = Array.from({ length: daysInMonth }, (_, i) => i + 1);
   
+  const todayStr = formatDateStr(new Date());
+  const isPastSelectedDate = selectedDateStr < todayStr;
   const selectedDayReservations = reservations.filter(res => res.date === selectedDateStr && res.status !== 'cancelled');
   const selectedDayClosedInfos = closedDays.filter(cd => cd.date === selectedDateStr);
   const isAllClosedSelected = selectedDayClosedInfos.some(cd => !cd.startTime || !cd.endTime);
   const isPartiallyClosedSelected = selectedDayClosedInfos.length > 0 && !isAllClosedSelected;
-  const todayStr = formatDateStr(new Date());
   const todaysReservations = useMemo(() => { return reservations.filter(r => r.date === todayStr && r.status !== 'cancelled'); }, [reservations, todayStr]);
+  const { open: selectedOpen, close: selectedClose } = getOperatingHoursForDate(selectedDateStr, operatingHours);
 
   const isCurrentlyUsing = (startTime, endTime) => {
     const now = new Date(); const currentMinutes = now.getHours() * 60 + now.getMinutes();
@@ -843,7 +1064,7 @@ function CalendarView({ reservations, closedDays, isAdmin, loggedInGroup, onEdit
               const isAllClosed = dayClosedInfos.some(cd => !cd.startTime || !cd.endTime);
               const isPartiallyClosed = dayClosedInfos.length > 0 && !isAllClosed;
               const hasApp = dayRes.length > 0;
-              const isToday = formatDateStr(new Date()) === dStr;
+              const isToday = todayStr === dStr;
               const isHol = isHoliday(dStr);
               const dateObj = new Date(currentYear, currentMonth - 1, d);
               const dayOfWeek = dateObj.getDay();
@@ -866,12 +1087,16 @@ function CalendarView({ reservations, closedDays, isAdmin, loggedInGroup, onEdit
         </div>
         <div className="bg-white rounded-2xl shadow-md border overflow-hidden flex flex-col h-full min-h-[500px]">
           <div className="p-5 bg-blue-800 text-white font-bold flex justify-between items-center text-sm border-b-4 border-blue-900">
-            <span>{String(selectedDateStr).split('-')[1] || ''}月{String(selectedDateStr).split('-')[2] || ''}日 の詳細</span><Clock className="w-5 h-5 opacity-60" />
+            <div>
+              <span>{String(selectedDateStr).split('-')[1] || ''}月{String(selectedDateStr).split('-')[2] || ''}日 の詳細</span>
+              <span className="block text-[10px] text-blue-200 font-normal mt-0.5">利用可能時間: {selectedOpen}〜{selectedClose}</span>
+            </div>
+            <Clock className="w-5 h-5 opacity-60" />
           </div>
           <div className="p-5 flex-1 overflow-y-auto bg-gray-50/50 space-y-4">
             {(isAllClosedSelected || isPartiallyClosedSelected) && (
               <div className="bg-red-50 border-2 border-red-100 p-4 rounded-xl flex flex-col gap-2 text-red-700 animate-in slide-in-from-top-2">
-                <div className="flex items-start space-x-3"><Ban className="w-5 h-5 mt-0.5 flex-shrink-0" /><div><p className="font-black text-sm uppercase tracking-widest">{isAllClosedSelected ? '休館日' : '一部休館（時間指定ブロック）'}</p><p className="text-xs font-bold leading-relaxed">{closedDays.find(cd => cd.date === selectedDateStr)?.reason || 'この日は施設のご利用が制限されています。'}</p></div></div>
+                <div className="flex items-start space-x-3"><Ban className="w-5 h-5 mt-0.5 flex-shrink-0" /><div><p className="font-black text-sm uppercase tracking-widest">{isAllClosedSelected ? '休館日' : '一部休館（時間指定ブロック）'}</p><p className="text-xs font-bold leading-relaxed">{selectedDayClosedInfos.find(cd => cd.reason)?.reason || 'この日は施設のご利用が制限されています。'}</p></div></div>
                 {isPartiallyClosedSelected && <div className="bg-white p-2 rounded text-xs font-bold border border-red-200">制限時間: {selectedDayClosedInfos.filter(cd => cd.startTime).map(cd => `${cd.startTime}~${cd.endTime}`).join(', ')}</div>}
               </div>
             )}
@@ -880,12 +1105,13 @@ function CalendarView({ reservations, closedDays, isAdmin, loggedInGroup, onEdit
               <div className="space-y-4">
                 {selectedDayReservations.sort((a,b)=>String(a.startTime || "").localeCompare(String(b.startTime || ""))).map(res => {
                    const isOwnReservation = isAdmin || res.groupId === loggedInGroup?.id;
+                   const canModify = isOwnReservation && (isAdmin || !isPastSelectedDate);
                    return (
-                    <div key={res.id} className={`border-l-8 p-4 rounded-xl shadow transition-all relative group ${isOwnReservation ? 'border-orange-500 bg-orange-50/30 hover:scale-[1.02] cursor-pointer' : 'border-blue-500 bg-white'}`} onClick={() => isOwnReservation && onEditClick(res)}>
-                      {isOwnReservation && <div className="absolute top-3 right-3 opacity-0 group-hover:opacity-100 transition-opacity flex gap-2"><button onClick={(e) => { e.stopPropagation(); onDeleteClick(res); }} className="bg-red-50 text-red-600 px-3 py-1.5 rounded-lg text-xs font-bold hover:bg-red-100 flex items-center shadow-sm transition-colors border border-red-200"><Trash2 className="w-3 h-3 mr-1" /> 取消</button></div>}
+                    <div key={res.id} className={`border-l-8 p-4 rounded-xl shadow transition-all relative group ${canModify ? 'border-orange-500 bg-orange-50/30 hover:scale-[1.02] cursor-pointer' : isOwnReservation ? 'border-orange-300 bg-orange-50/10' : 'border-blue-500 bg-white'}`} onClick={() => canModify && onEditClick(res)}>
+                      {canModify && <div className="absolute top-3 right-3 opacity-0 group-hover:opacity-100 transition-opacity flex gap-2"><button onClick={(e) => { e.stopPropagation(); onDeleteClick(res); }} className="bg-red-50 text-red-600 px-3 py-1.5 rounded-lg text-xs font-bold hover:bg-red-100 flex items-center shadow-sm transition-colors border border-red-200"><Trash2 className="w-3 h-3 mr-1" /> 取消</button></div>}
                       <div className="text-base font-bold text-gray-900 mb-1 tracking-tight pr-28">{res.startTime || '--:--'} - {res.endTime || '--:--'}</div>
                       <div className="text-xs font-bold text-blue-700 my-1 bg-blue-50 px-2 py-0.5 rounded inline-block border border-blue-100">{res.place} {res.courts ? `(${Array.isArray(res.courts) ? res.courts.join(', ') : res.courts})` : ''}</div>
-                      <div className="text-[10px] font-bold text-gray-500 border-t pt-2 mt-2 truncate flex items-center gap-2"><span>団体: <span className="text-gray-700">{res.name}</span></span>{isOwnReservation && <span className="bg-orange-500 text-white text-[8px] px-1.5 py-0.5 rounded-sm">あなたの予約</span>}</div>
+                      <div className="text-[10px] font-bold text-gray-500 border-t pt-2 mt-2 truncate flex items-center gap-2"><span>団体: <span className="text-gray-700">{res.name}</span></span>{isOwnReservation && <span className="bg-orange-500 text-white text-[8px] px-1.5 py-0.5 rounded-sm">{canModify ? 'あなたの予約（クリックで変更）' : 'あなたの予約（終了）'}</span>}</div>
                     </div>
                   );
                 })}
@@ -893,8 +1119,8 @@ function CalendarView({ reservations, closedDays, isAdmin, loggedInGroup, onEdit
             ) : !isAllClosedSelected && <div className="flex flex-col items-center justify-center h-full text-gray-400 space-y-4 py-10 opacity-50 grayscale"><CheckSquare className="w-12 h-12" /><p className="text-sm font-bold">予約はありません</p></div>}
           </div>
           <div className="p-5 border-t bg-white">
-            <button disabled={isAllClosedSelected} onClick={() => onReserveClick(selectedDateStr)} className={`w-full py-3.5 rounded-xl font-bold text-base transition-all active:scale-95 flex items-center justify-center shadow-lg ${isAllClosedSelected ? 'bg-gray-200 text-gray-400 cursor-not-allowed shadow-none' : 'bg-blue-600 text-white hover:bg-blue-700'}`}>
-              <Plus className="w-5 h-5 mr-2" /> {isAllClosedSelected ? '予約不可（終日休館日）' : 'この日で予約'}
+            <button disabled={isAllClosedSelected || (!isAdmin && isPastSelectedDate)} onClick={() => onReserveClick(selectedDateStr)} className={`w-full py-3.5 rounded-xl font-bold text-base transition-all active:scale-95 flex items-center justify-center shadow-lg ${(isAllClosedSelected || (!isAdmin && isPastSelectedDate)) ? 'bg-gray-200 text-gray-400 cursor-not-allowed shadow-none' : 'bg-blue-600 text-white hover:bg-blue-700'}`}>
+              <Plus className="w-5 h-5 mr-2" /> {isAllClosedSelected ? '予約不可（終日休館日）' : (!isAdmin && isPastSelectedDate) ? '過去の日付は予約不可' : 'この日で予約'}
             </button>
           </div>
         </div>
@@ -903,7 +1129,8 @@ function CalendarView({ reservations, closedDays, isAdmin, loggedInGroup, onEdit
   );
 }
 
-function ReservationForm({ initialDate, reservations, closedDays, groups, user, loggedInGroup, isAdmin, onSuccess }) {
+// --- 新規予約画面（🔴②時間チェック、③過去日防止、⑤枠計算統一、🟡①営業時間連動） ---
+function ReservationForm({ initialDate, reservations, closedDays, operatingHours, groups, user, loggedInGroup, isAdmin, onSuccess }) {
   const [adminSelectedGroupId, setAdminSelectedGroupId] = useState('');
   const currentGroupId = isAdmin ? adminSelectedGroupId : loggedInGroup?.id;
   const selectedGroupData = groups.find(g => g.id === currentGroupId);
@@ -920,6 +1147,8 @@ function ReservationForm({ initialDate, reservations, closedDays, groups, user, 
   const [recurringEndDate, setRecurringEndDate] = useState('');
   const [showConfirmModal, setShowConfirmModal] = useState(false);
 
+  const todayStr = formatDateStr(new Date());
+
   const maxRecurringCount = useMemo(() => {
     if (userType === 'mcc' || userType === 'soumu') return 53;
     if (userType === 'employee') return 27;
@@ -930,12 +1159,14 @@ function ReservationForm({ initialDate, reservations, closedDays, groups, user, 
     if (!selectedDate) return [];
     let dates = [selectedDate];
     if (isRecurring && recurringEndDate) {
-      let current = new Date(selectedDate);
-      const end = new Date(recurringEndDate);
-      while (true) {
-        current.setDate(current.getDate() + 7);
-        if (current > end) break;
-        dates.push(formatDateStr(current));
+      let current = parseLocalDate(selectedDate);
+      const end = parseLocalDate(recurringEndDate);
+      if (current && end) {
+        while (true) {
+          current.setDate(current.getDate() + 7);
+          if (current > end) break;
+          dates.push(formatDateStr(current));
+        }
       }
     }
     return dates;
@@ -991,9 +1222,14 @@ function ReservationForm({ initialDate, reservations, closedDays, groups, user, 
     e.preventDefault();
     if (!user) return alert("認証エラーです");
     if (!currentGroupId) return alert("団体を選択してください。");
+    if (!selectedDate) return alert("利用日を選択してください。");
+    if (!isAdmin && selectedDate < todayStr) return alert("過去の日付は予約できません。今日以降の日付を選択してください。");
+    if (!formData.startTime || !formData.endTime) return alert("開始時間と終了時間を入力してください。");
+    if (String(formData.startTime) >= String(formData.endTime)) return alert("終了時間は開始時間より後に設定してください。");
     if (selectedFacilities.length === 0) return alert("利用する施設を選択してください。");
-    if (!isRecurring && isSelectedDateAllClosed) return alert("指定された時間は休館ブロックと被るため予約できません。");
-    if (isRecurring && partitionedDates.valid.length === 0) return alert("選択された期間の全ての日付が休館日または対象外です。");
+    if (!isRecurring && isSelectedDateAllClosed) return alert("終日休館日のため予約できません。");
+    if (!isRecurring && partitionedDates.valid.length === 0) return alert("指定された時間帯は休館・メンテナンスブロックと重複しているため予約できません。");
+    if (isRecurring && partitionedDates.valid.length === 0) return alert("選択された期間の全ての日付が休館日または制限時間帯と重複しています。");
     if (selectedFacilities.includes('体育館') && selectedCourts.length === 0) return alert("コート(A-F)を選んでください。");
     if (!isAdmin && selectedFacilities.includes('体育館') && selectedCourts.length > 3) return alert("体育館の利用は最大3面までです。");
     if (!selectedGroupData) return alert("団体が見つかりません。");
@@ -1004,6 +1240,16 @@ function ReservationForm({ initialDate, reservations, closedDays, groups, user, 
     }
 
     let requiresAdminOverride = false; let adminOverrideMessages = [];
+
+    // 営業時間外チェック（全対象日）
+    for (const d of partitionedDates.valid) {
+      const { open, close, isHolidayType } = getOperatingHoursForDate(d, operatingHours);
+      if (String(formData.startTime) < open || String(formData.endTime) > close) {
+        adminOverrideMessages.push(`・${d} は${isHolidayType ? '土日・祝日' : '平日'}の利用可能時間（${open}〜${close}）外です。`);
+        requiresAdminOverride = true;
+        break;
+      }
+    }
 
     if (partitionedDates.targetDates.length > maxRecurringCount) {
       adminOverrideMessages.push(`・定期予約上限（${maxRecurringCount}回）を超えています。`); requiresAdminOverride = true;
@@ -1016,12 +1262,14 @@ function ReservationForm({ initialDate, reservations, closedDays, groups, user, 
     
     // 保有期間ルール（部活：1年=11ヶ月先、社内：6ヶ月=5ヶ月先、社外：3ヶ月=2ヶ月先）
     for (const d of partitionedDates.valid) {
-      const targetDateObj = new Date(String(d));
+      const targetDateObj = parseLocalDate(d);
+      if (!targetDateObj) continue;
       if (userType === 'mcc' && targetDateObj > getEndOfMonth(baseMonthDate, 11)) { adminOverrideMessages.push(`・会社の部活の予約可能期間（1年分保有）を超えています。`); requiresAdminOverride = true; break; }
       if (userType === 'employee' && targetDateObj > getEndOfMonth(baseMonthDate, 5)) { adminOverrideMessages.push(`・従業員の予約可能期間（6ヶ月分保有）を超えています。`); requiresAdminOverride = true; break; }
       if (userType === 'external' && targetDateObj > getEndOfMonth(baseMonthDate, 2)) { adminOverrideMessages.push(`・一般・団体の予約可能期間（3ヶ月分保有）を超えています。`); requiresAdminOverride = true; break; }
     }
 
+    // 月間利用枠チェック（統一ロジック isQuotaConsuming を使用）
     const newBookingMinutes = calculateDurationMinutes(formData.startTime, formData.endTime);
     const monthlyNewBookings = {};
     partitionedDates.valid.forEach(d => { const monthStr = String(d).substring(0, 7); monthlyNewBookings[monthStr] = (monthlyNewBookings[monthStr] || 0) + 1; });
@@ -1032,12 +1280,16 @@ function ReservationForm({ initialDate, reservations, closedDays, groups, user, 
 
     for (const monthStr of Object.keys(monthlyNewBookings)) {
       const additionalMinutes = newBookingMinutes * monthlyNewBookings[monthStr];
-      const existingResInMonth = reservations.filter(r => r.groupId === currentGroupId && String(r.date || "").startsWith(monthStr) && r.status !== 'cancelled');
+      const existingResInMonth = reservations.filter(r => r.groupId === currentGroupId && String(r.date || "").startsWith(monthStr));
       let currentTotalMinutes = 0;
-      existingResInMonth.forEach(r => { currentTotalMinutes += calculateDurationMinutes(r.startTime, r.endTime); });
+      existingResInMonth.forEach(r => {
+        if (isQuotaConsuming(r)) {
+          currentTotalMinutes += calculateDurationMinutes(r.startTime, r.endTime);
+        }
+      });
 
       if (!isExempt && currentTotalMinutes + additionalMinutes > limitMinutes) {
-        adminOverrideMessages.push(`・【${monthStr}】の月間予約上限を超過します。`); requiresAdminOverride = true;
+        adminOverrideMessages.push(`・【${monthStr}】の月間予約上限（${limitMinutes/60}時間）を超過します。`); requiresAdminOverride = true;
       }
     }
 
@@ -1122,13 +1374,13 @@ function ReservationForm({ initialDate, reservations, closedDays, groups, user, 
                     <RefreshCw className={`w-3 h-3 ${isRecurring ? 'animate-spin-slow' : ''}`} />定期予約{isRecurring ? 'ON' : 'OFF'}
                   </button>
                 </div>
-                <input type="date" required value={selectedDate} onChange={(e)=>setSelectedDate(e.target.value)} className={`border-2 p-4 rounded-2xl w-full font-bold text-lg outline-none transition-all ${isSelectedDateAllClosed ? 'border-red-500 bg-red-50 text-red-900' : 'border-gray-100 text-blue-900 focus:border-blue-500'}`} />
+                <input type="date" required min={isAdmin ? undefined : todayStr} value={selectedDate} onChange={(e)=>setSelectedDate(e.target.value)} className={`border-2 p-4 rounded-2xl w-full font-bold text-lg outline-none transition-all ${isSelectedDateAllClosed ? 'border-red-500 bg-red-50 text-red-900' : 'border-gray-100 text-blue-900 focus:border-blue-500'}`} />
                 {isSelectedDateAllClosed && <p className="text-red-500 text-xs font-black flex items-center gap-1 mt-1 px-1"><Ban className="w-3 h-3" /> 終日休館日のため予約できません</p>}
               </div>
               {isRecurring && (
                 <div className="space-y-2 animate-in slide-in-from-top-2">
                   <label className="text-[10px] font-bold text-indigo-500 uppercase tracking-widest px-1 flex items-center gap-2"><RefreshCw className="w-3 h-3" /> 定期予約の終了日 *</label>
-                  <input type="date" required value={recurringEndDate} onChange={(e)=>setRecurringEndDate(e.target.value)} className={`border-2 p-4 rounded-2xl w-full font-bold text-lg text-indigo-900 outline-none transition-all ${hasClosedDayInTargets ? 'border-amber-400 bg-amber-50' : 'border-indigo-100 focus:border-indigo-500'}`} />
+                  <input type="date" required min={selectedDate || todayStr} value={recurringEndDate} onChange={(e)=>setRecurringEndDate(e.target.value)} className={`border-2 p-4 rounded-2xl w-full font-bold text-lg text-indigo-900 outline-none transition-all ${hasClosedDayInTargets ? 'border-amber-400 bg-amber-50' : 'border-indigo-100 focus:border-indigo-500'}`} />
                   {userType && <p className="text-[10px] text-indigo-500 font-bold px-1 mt-1">※ 現在の団体区分では最大 {maxRecurringCount} 回分まで一括申請可能です。</p>}
                   {hasClosedDayInTargets && <div className="bg-amber-50 border border-amber-200 p-2 rounded-lg mt-2"><p className="text-amber-700 text-[10px] font-black flex items-center gap-1"><AlertTriangle className="w-3 h-3" /> 休館日や制限時間帯が含まれています（自動除外）</p></div>}
                 </div>
@@ -1137,9 +1389,12 @@ function ReservationForm({ initialDate, reservations, closedDays, groups, user, 
 
             <div className="space-y-3 px-2 pt-2 animate-in fade-in duration-500">
               <label className="text-xs font-bold text-blue-700 flex items-center gap-2"><MousePointerClick className="w-5 h-5" /> スケジュールアシスタント（ドラッグで予約）</label>
-              <p className="text-[10px] text-gray-500 font-bold mb-2">※ 表で「時間」と「場所」をマウスでなぞると自動で入力されます。<br/>※ 土日・祝日も 21:00 までご利用いただけます。</p>
+              <p className="text-[10px] text-gray-500 font-bold mb-2">
+                ※ 表で「時間」と「場所」をマウスでなぞると自動で入力されます。<br/>
+                ※ 平日 08:30〜21:00 ／ 土日・祝日 {operatingHours.holidayStartTime}〜{operatingHours.holidayEndTime}
+              </p>
               {selectedDate && !isSelectedDateAllClosed ? (
-                <TimeGridSelector selectedDate={selectedDate} reservations={reservations} closedDays={closedDays} currentStartTime={formData.startTime} currentEndTime={formData.endTime} currentFacilities={selectedFacilities} currentCourts={selectedCourts} isAdmin={isAdmin} onSelectionChange={({ startTime, endTime, facilities, courts }) => { setFormData(prev => ({ ...prev, startTime, endTime })); setSelectedFacilities(facilities); setSelectedCourts(courts); }} />
+                <TimeGridSelector selectedDate={selectedDate} reservations={reservations} closedDays={closedDays} operatingHours={operatingHours} currentStartTime={formData.startTime} currentEndTime={formData.endTime} currentFacilities={selectedFacilities} currentCourts={selectedCourts} isAdmin={isAdmin} onSelectionChange={({ startTime, endTime, facilities, courts }) => { setFormData(prev => ({ ...prev, startTime, endTime })); setSelectedFacilities(facilities); setSelectedCourts(courts); }} />
               ) : (
                 <div className="bg-gray-50 border-2 border-gray-100 rounded-2xl p-8 text-center text-gray-400 font-bold">{isSelectedDateAllClosed ? '終日休館日のためタイムラインは表示されません' : '利用日を選択するとタイムラインが表示されます'}</div>
               )}
@@ -1236,7 +1491,7 @@ function ReservationForm({ initialDate, reservations, closedDays, groups, user, 
             <div><p className="text-[10px] font-black text-blue-400 uppercase tracking-widest">団体名</p><p className="font-bold text-blue-900">{groupName}</p></div>
             <div>
               <p className="text-[10px] font-black text-blue-400 uppercase tracking-widest">日時</p>
-              <p className="font-bold text-blue-900">{isRecurring ? `${selectedDate} から ${recurringEndDate} までの毎週` : selectedDate} <br/>{formData.startTime} 〜 {formData.endTime}</p>
+              <p className="font-bold text-blue-900">{isRecurring ? `${selectedDate} から ${recurringEndDate} までの毎週（有効 ${partitionedDates.valid.length}回）` : selectedDate} <br/>{formData.startTime} 〜 {formData.endTime}</p>
             </div>
             <div><p className="text-[10px] font-black text-blue-400 uppercase tracking-widest">場所</p><p className="font-bold text-blue-900">{selectedFacilities.join(', ')} {selectedCourts.length > 0 ? `(${selectedCourts.join(', ')})` : ''}</p></div>
             <div><p className="text-[10px] font-black text-blue-400 uppercase tracking-widest">目的</p><p className="font-bold text-blue-900">{formData.purpose}</p></div>
@@ -1254,46 +1509,114 @@ function ReservationForm({ initialDate, reservations, closedDays, groups, user, 
   );
 }
 
+// --- 取消画面（🔴③過去予約保護 ＋ 提案C：まとめて複数選択キャンセル） ---
 function CancelView({ reservations, groups, penaltySettings, isAdmin, loggedInGroup, onSuccess }) {
   const [adminSearchId, setAdminSearchId] = useState('');
   const [isExemptChecked, setIsExemptChecked] = useState(false);
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const todayStr = formatDateStr(new Date());
   const targetGroup = isAdmin ? groups.find(g => String(g.authId || "").trim().toUpperCase() === String(adminSearchId).trim().toUpperCase()) : loggedInGroup;
   
   const filteredResults = useMemo(() => {
     if (!targetGroup) return [];
-    return reservations.filter(res => res.status !== 'cancelled' && res.groupId === targetGroup.id);
-  }, [reservations, targetGroup]);
+    return reservations
+      .filter(res => {
+        if (res.status === 'cancelled' || res.groupId !== targetGroup.id) return false;
+        // 一般利用者は今日以降の予約のみ表示（過去の予約を誤って消してペナルティになるのを防止）
+        if (!isAdmin && String(res.date || "") < todayStr) return false;
+        return true;
+      })
+      .sort((a,b) => String(a.date || "").localeCompare(String(b.date || "")) || String(a.startTime || "").localeCompare(String(b.startTime || "")));
+  }, [reservations, targetGroup, isAdmin, todayStr]);
 
-  const handleCancel = async (targetRes) => {
-    const willPenalty = isPenaltyTarget(targetRes);
-    if (willPenalty && !isExemptChecked) {
-      if (!window.confirm("【警告：ペナルティ対象のキャンセルです】\n当日・無断キャンセルのため、ペナルティ（予約停止）の対象となります。\n本当にキャンセルを実行しますか？")) return;
+  // 対象団体が変わったら選択解除
+  useEffect(() => {
+    setSelectedIds([]);
+  }, [targetGroup?.id]);
+
+  const toggleSelectId = (id) => {
+    setSelectedIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
+  };
+
+  const toggleSelectAll = () => {
+    if (selectedIds.length === filteredResults.length) {
+      setSelectedIds([]);
     } else {
-      if (!window.confirm('この予約を取り消しますか？')) return;
+      setSelectedIds(filteredResults.map(r => r.id));
+    }
+  };
+
+  const executeCancelList = async (targetList) => {
+    if (!targetList || targetList.length === 0) return;
+
+    const penaltyTargets = targetList.filter(r => isPenaltyTarget(r));
+    const penaltyCountToAdd = (isExemptChecked) ? 0 : penaltyTargets.length;
+
+    if (penaltyCountToAdd > 0) {
+      const msg = targetList.length === 1
+        ? "【警告：ペナルティ対象のキャンセルです】\n当日・無断キャンセルのため、ペナルティ（予約停止）および月間枠消費の対象となります。\n本当にキャンセルを実行しますか？"
+        : `【警告：選択した ${targetList.length}件 のうち、${penaltyCountToAdd}件 がペナルティ対象です】\n当日・無断キャンセル分はペナルティ（予約停止）および月間枠消費の対象となります。\n本当にまとめてキャンセルを実行しますか？`;
+      if (!window.confirm(msg)) return;
+    } else {
+      const msg = targetList.length === 1
+        ? "この予約を取り消しますか？（※前日までのキャンセル・特例免除は月間利用枠が戻ります）"
+        : `選択した ${targetList.length}件 の予約をまとめて取り消しますか？`;
+      if (!window.confirm(msg)) return;
     }
 
+    setIsSubmitting(true);
     try {
-      const batch = writeBatch(db);
-      const resRef = doc(db, 'artifacts', appId, 'public', 'data', 'reservations', targetRes.id);
-      batch.update(resRef, { status: 'cancelled', cancelReason: isExemptChecked ? '災害等による特例免除' : '自己都合' });
+      // FirestoreのwriteBatch上限（500件）に備えてチャンク分割
+      const CHUNK_SIZE = 400;
+      for (let i = 0; i < targetList.length; i += CHUNK_SIZE) {
+        const chunk = targetList.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach(targetRes => {
+          const willPenalty = isPenaltyTarget(targetRes);
+          const returnQuota = !willPenalty || isExemptChecked;
+          const reason = isExemptChecked
+            ? '災害等による特例免除'
+            : (!willPenalty ? '前日までの通常キャンセル' : '当日キャンセル');
+          const resRef = doc(db, 'artifacts', appId, 'public', 'data', 'reservations', targetRes.id);
+          batch.update(resRef, { status: 'cancelled', cancelReason: reason, quotaReturned: returnQuota });
+        });
 
-      if (willPenalty && !isExemptChecked) {
-        const groupRef = doc(db, 'artifacts', appId, 'public', 'data', 'groups', targetGroup.id);
-        const newCount = (targetGroup.penaltyCount || 0) + 1;
-        let pDays = newCount === 1 ? 0 : (penaltySettings.secondPenaltyDays || 30);
-        let pUntil = targetGroup.penaltyUntil;
-        if (pDays > 0) { const d = new Date(); d.setDate(d.getDate() + pDays); pUntil = d.toISOString(); }
-        batch.update(groupRef, { penaltyCount: newCount, penaltyUntil: pUntil });
+        // 最後のチャンクで団体のペナルティを更新
+        if (i + CHUNK_SIZE >= targetList.length && penaltyCountToAdd > 0 && targetGroup) {
+          const groupRef = doc(db, 'artifacts', appId, 'public', 'data', 'groups', targetGroup.id);
+          const currentCount = targetGroup.penaltyCount || 0;
+          const newCount = currentCount + penaltyCountToAdd;
+          let pUntil = targetGroup.penaltyUntil || null;
+          if (newCount >= 2) {
+            const pDays = penaltySettings.secondPenaltyDays || 30;
+            if (pDays > 0) {
+              const d = new Date();
+              d.setDate(d.getDate() + pDays);
+              pUntil = d.toISOString();
+            }
+          }
+          batch.update(groupRef, { penaltyCount: newCount, penaltyUntil: pUntil });
+        }
+        await batch.commit();
       }
-      await batch.commit(); onSuccess(); setIsExemptChecked(false);
-    } catch (err) { alert("削除に失敗しました。"); }
+      setSelectedIds([]);
+      setIsExemptChecked(false);
+      onSuccess(targetList.length === 1 ? '予約を取り消しました' : `${targetList.length}件の予約をまとめて取り消しました`);
+    } catch (err) {
+      console.error(err);
+      alert("削除に失敗しました。");
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
     <div className="max-w-2xl mx-auto space-y-8 animate-in fade-in duration-500">
       <div className="text-center space-y-2">
         <h2 className="text-3xl font-black text-gray-900 tracking-tight flex items-center justify-center"><XCircle className="w-8 h-8 mr-3 text-red-500" /> 予約の取り消し</h2>
-        <p className="text-sm text-gray-500 font-bold">不要になった予約はごみ箱ボタンでキャンセルできます</p>
+        <p className="text-sm text-gray-500 font-bold">不要になった予約は1件ずつ、またはチェックでまとめてキャンセルできます</p>
       </div>
       <div className="bg-white p-8 rounded-[2.5rem] border shadow-xl">
         {isAdmin && (
@@ -1304,33 +1627,67 @@ function CancelView({ reservations, groups, penaltySettings, isAdmin, loggedInGr
         )}
         {targetGroup ? (
           <div className="space-y-4 animate-in fade-in">
-            <div className="text-center mb-6"><span className="bg-red-100 text-red-700 px-4 py-1.5 rounded-full text-sm font-black border border-red-200">{targetGroup.name} の予約一覧</span></div>
+            <div className="text-center mb-4"><span className="bg-red-100 text-red-700 px-4 py-1.5 rounded-full text-sm font-black border border-red-200">{targetGroup.name} の予約一覧（{filteredResults.length}件）</span></div>
             {filteredResults.length > 0 && isAdmin && (
               <div className="bg-red-50 p-4 rounded-2xl mb-4 border border-red-200">
                 <label className="flex items-start gap-3 cursor-pointer p-2 hover:bg-red-100 rounded-lg transition-colors">
                   <input type="checkbox" checked={isExemptChecked} onChange={(e) => setIsExemptChecked(e.target.checked)} className="mt-1 w-4 h-4 text-red-600 rounded border-gray-300 focus:ring-red-500" />
                   <div>
                     <span className="text-sm font-black text-red-800 block">災害・大雪などによる特例免除として申告する（管理者専用）</span>
-                    <span className="text-[10px] font-bold text-red-600 block mt-1 leading-relaxed">※当日・無断キャンセルでもペナルティが免除されます。</span>
+                    <span className="text-[10px] font-bold text-red-600 block mt-1 leading-relaxed">※当日・無断キャンセルでもペナルティが免除され、利用枠も戻ります。</span>
                   </div>
                 </label>
               </div>
             )}
+
+            {/* 提案C：まとめて取消バー */}
+            {filteredResults.length > 1 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 bg-gray-50 p-3.5 rounded-2xl border border-gray-200">
+                <label className="flex items-center gap-2 text-xs font-black text-gray-700 cursor-pointer select-none px-2">
+                  <input
+                    type="checkbox"
+                    checked={selectedIds.length === filteredResults.length && filteredResults.length > 0}
+                    onChange={toggleSelectAll}
+                    className="w-4 h-4 rounded text-red-600 focus:ring-red-500"
+                  />
+                  すべて選択（{selectedIds.length}/{filteredResults.length}件）
+                </label>
+                <button
+                  type="button"
+                  disabled={selectedIds.length === 0 || isSubmitting}
+                  onClick={() => executeCancelList(filteredResults.filter(r => selectedIds.includes(r.id)))}
+                  className="bg-red-600 text-white px-4 py-2 rounded-xl text-xs font-black hover:bg-red-700 shadow-md transition-all disabled:bg-gray-300 disabled:shadow-none flex items-center gap-1.5"
+                >
+                  {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
+                  選択した {selectedIds.length}件 をまとめて取消
+                </button>
+              </div>
+            )}
+
             {filteredResults.length > 0 ? (
-              filteredResults.sort((a,b) => String(a.date || "").localeCompare(String(b.date || ""))).map(res => {
+              filteredResults.map(res => {
                 const willPenalty = isPenaltyTarget(res);
+                const isPast = String(res.date || "") < todayStr;
+                const isSelected = selectedIds.includes(res.id);
                 return (
-                  <div key={res.id} className="bg-white p-6 rounded-3xl border-2 border-gray-50 shadow-md flex justify-between items-center group hover:border-red-100 transition-all">
-                    <div className="space-y-1 relative w-full pr-4">
-                      {willPenalty && !isExemptChecked && <div className="absolute -top-3 -right-2 bg-red-500 text-white text-[9px] font-black px-2 py-0.5 rounded shadow animate-pulse">ペナルティ対象</div>}
+                  <div key={res.id} className={`bg-white p-5 rounded-3xl border-2 shadow-md flex justify-between items-center gap-3 group transition-all ${isSelected ? 'border-red-400 bg-red-50/30' : 'border-gray-50 hover:border-red-100'}`}>
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={() => toggleSelectId(res.id)}
+                      className="w-5 h-5 rounded border-gray-300 text-red-600 focus:ring-red-500 flex-shrink-0 cursor-pointer"
+                    />
+                    <div className="space-y-1 relative w-full pr-2 cursor-pointer" onClick={() => toggleSelectId(res.id)}>
+                      {willPenalty && !isExemptChecked && <div className="absolute -top-3 right-0 bg-red-500 text-white text-[9px] font-black px-2 py-0.5 rounded shadow animate-pulse">ペナルティ対象</div>}
+                      {isPast && isAdmin && <span className="inline-block bg-gray-200 text-gray-600 text-[9px] font-black px-1.5 py-0.5 rounded mr-1">過去</span>}
                       <div className="font-black text-lg text-gray-900">{res.date} <span className="text-red-500 ml-2">({res.startTime}-{res.endTime})</span></div>
                       <div className="text-xs font-bold text-gray-500">{res.place} {res.courts ? `(${Array.isArray(res.courts) ? res.courts.join(', ') : res.courts})` : ''}</div>
                     </div>
-                    <button onClick={() => handleCancel(res)} className="bg-red-50 text-red-500 p-4 rounded-2xl hover:bg-red-500 hover:text-white transition-all shadow-sm flex-shrink-0"><Trash2 className="w-6 h-6" /></button>
+                    <button disabled={isSubmitting} onClick={() => executeCancelList([res])} className="bg-red-50 text-red-500 p-3.5 rounded-2xl hover:bg-red-500 hover:text-white transition-all shadow-sm flex-shrink-0" title="この予約を取り消す"><Trash2 className="w-5 h-5" /></button>
                   </div>
                 );
               })
-            ) : <div className="text-center py-12 text-gray-400 space-y-2"><CheckSquare className="w-10 h-10 mx-auto opacity-20" /><p className="font-bold">現在、有効な予約はありません</p></div>}
+            ) : <div className="text-center py-12 text-gray-400 space-y-2"><CheckSquare className="w-10 h-10 mx-auto opacity-20" /><p className="font-bold">現在、取り消し可能な有効な予約はありません</p></div>}
           </div>
         ) : !isAdmin && <div className="text-center py-12 text-gray-400 space-y-2"><p className="font-bold">団体情報が見つかりません。再ログインしてください。</p></div>}
       </div>
@@ -1338,6 +1695,7 @@ function CancelView({ reservations, groups, penaltySettings, isAdmin, loggedInGr
   );
 }
 
+// --- 連絡・故障報告画面 ---
 function ReportView({ groups, user, isAdmin, loggedInGroup, onSuccess }) {
   const [adminSearchId, setAdminSearchId] = useState('');
   const [category, setCategory] = useState('施設・設備について');
@@ -1397,7 +1755,8 @@ function ReportView({ groups, user, isAdmin, loggedInGroup, onSuccess }) {
   );
 }
 
-function AdminDashboard({ reservations, closedDays, groups, reports, currentAnnouncement, penaltySettings, onStatusUpdate }) {
+// --- 管理者ダッシュボード（🟡①〜④復元 ＋ 提案A：曜日指定一括ブロック） ---
+function AdminDashboard({ reservations, closedDays, groups, reports, currentAnnouncement, penaltySettings, operatingHours, onStatusUpdate }) {
   const [printWeekStart, setPrintWeekStart] = useState(formatDateStr(new Date()));
   const [showPrintView, setShowPrintView] = useState(false);
   const [showMonthlyPrintView, setShowMonthlyPrintView] = useState(false); 
@@ -1408,14 +1767,18 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
   const [closedStartTime, setClosedStartTime] = useState('');
   const [closedEndTime, setClosedEndTime] = useState('');
   const [closedReason, setClosedReason] = useState('');
+  // 提案A：曜日指定（0:日 〜 6:土）
+  const [closedWeekdays, setClosedWeekdays] = useState([0, 1, 2, 3, 4, 5, 6]);
+  const [isSavingClosed, setIsSavingClosed] = useState(false);
 
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupType, setNewGroupType] = useState('external');
   const [newGroupAuthId, setNewGroupAuthId] = useState('');
   const [newGroupPassword, setNewGroupPassword] = useState('kaiteki-user');
-  const [newGroupLimitType, setNewGroupLimitType] = useState('unlimited');
+  const [newGroupLimitType, setNewGroupLimitType] = useState('20');
   const [editAnnouncementText, setEditAnnouncementText] = useState('');
   const [editPenaltySettings, setEditPenaltySettings] = useState({ secondPenaltyDays: 30 });
+  const [editOperatingHours, setEditOperatingHours] = useState({ holidayStartTime: '08:30', holidayEndTime: '21:00' });
   const [groupSearchTerm, setGroupSearchTerm] = useState('');
   const [resFilterPeriod, setResFilterPeriod] = useState('upcoming');
   const [resFilterGroup, setResFilterGroup] = useState('all');
@@ -1424,10 +1787,11 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
 
   useEffect(() => { setEditAnnouncementText(currentAnnouncement); }, [currentAnnouncement]);
   useEffect(() => { setEditPenaltySettings(penaltySettings); }, [penaltySettings]);
+  useEffect(() => { setEditOperatingHours(operatingHours); }, [operatingHours]);
 
   const governanceStats = useMemo(() => {
     const resInMonth = reservations.filter(r => String(r.date || "").startsWith(usageMonth));
-    const validResInMonth = resInMonth.filter(r => r.status !== 'cancelled' || (r.status === 'cancelled' && r.cancelReason !== '災害等による特例免除' && r.cancelReason !== '免除・枠戻し'));
+    const validResInMonth = resInMonth.filter(r => isQuotaConsuming(r));
     const cancelledResInMonth = resInMonth.filter(r => r.status === 'cancelled');
 
     const totalValidCount = validResInMonth.length;
@@ -1456,9 +1820,8 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
       let groupStat = statsMap.get(r.groupId);
       if (!groupStat) { groupStat = { id: r.groupId, name: r.name || '削除済', authId: '???', type: 'unknown', limitType: 'unlimited', usedMinutes: 0, totalResCount: 0, cancelCount: 0, totalUsers: 0 }; statsMap.set(r.groupId, groupStat); }
       groupStat.totalResCount++;
-      const isExemptCancel = r.status === 'cancelled' && (r.cancelReason === '災害等による特例免除' || r.cancelReason === '免除・枠戻し');
       if (r.status === 'cancelled') groupStat.cancelCount++;
-      if (!isExemptCancel) { groupStat.usedMinutes += calculateDurationMinutes(r.startTime, r.endTime); groupStat.totalUsers += Number(r.userCount) || 0; }
+      if (isQuotaConsuming(r)) { groupStat.usedMinutes += calculateDurationMinutes(r.startTime, r.endTime); groupStat.totalUsers += Number(r.userCount) || 0; }
     });
     return Array.from(statsMap.values()).map(s => { s.cancelRate = s.totalResCount > 0 ? Math.round((s.cancelCount / s.totalResCount) * 100) : 0; return s; }).sort((a, b) => b.usedMinutes - a.usedMinutes);
   }, [groups, reservations, usageMonth]);
@@ -1469,8 +1832,21 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
   };
 
   const handleUpdatePenaltySettings = async () => {
-    try { await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'penalty'), { secondPenaltyDays: Number(editPenaltySettings.secondPenaltyDays), updatedAt: new Date().toISOString() }); onStatusUpdate(); alert("更新しました"); } 
-    catch (err) { alert("失敗しました"); }
+    try { await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'penalty'), { secondPenaltyDays: Number(editPenaltySettings.secondPenaltyDays), updatedAt: new Date().toISOString() }); onStatusUpdate(); } 
+    catch (err) { alert("ペナルティ設定の保存に失敗しました"); }
+  };
+
+  const handleUpdateOperatingHours = async () => {
+    if (!editOperatingHours.holidayStartTime || !editOperatingHours.holidayEndTime) return alert("開始・終了時間を入力してください");
+    if (editOperatingHours.holidayStartTime >= editOperatingHours.holidayEndTime) return alert("閉館時間は開館時間より後に設定してください");
+    try {
+      await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'operating_hours'), {
+        holidayStartTime: editOperatingHours.holidayStartTime,
+        holidayEndTime: editOperatingHours.holidayEndTime,
+        updatedAt: new Date().toISOString()
+      });
+      onStatusUpdate();
+    } catch (err) { alert("開館時間の設定保存に失敗しました"); }
   };
 
   const handleResetPenalty = async (id, name) => {
@@ -1510,44 +1886,101 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
     return (reportFilter === 'all' ? reports : reports.filter(r => r.status === reportFilter)).sort((a, b) => (b.createdAt ? new Date(b.createdAt).getTime() : 0) - (a.createdAt ? new Date(a.createdAt).getTime() : 0));
   }, [reports, reportFilter]);
 
-  const updateReservationStatus = async (id, status) => { if (window.confirm(`変更しますか？`)) { await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'reservations', id), { status }); onStatusUpdate(); } };
-  const deleteReservationPermanent = async (id) => { if (window.confirm('完全削除しますか？')) { await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'reservations', id)); onStatusUpdate(); } };
+  const updateReservationStatus = async (id, status) => {
+    if (window.confirm(`この予約を「${status === 'approved' ? '予約確定に復元' : '取消（月間枠消費）'}」に変更しますか？`)) {
+      const payload = status === 'cancelled'
+        ? { status: 'cancelled', cancelReason: '管理者取消(枠消費)', quotaReturned: false }
+        : { status: 'approved', cancelReason: null, quotaReturned: false };
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'reservations', id), payload);
+      onStatusUpdate();
+    }
+  };
+  const deleteReservationPermanent = async (id) => { if (window.confirm('この予約を完全削除しますか？（利用枠も戻ります）')) { await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'reservations', id)); onStatusUpdate(); } };
   const updateReportStatus = async (id, status) => { try { await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'reports', id), { status }); onStatusUpdate(); } catch(e){} };
 
   const handleAddGroup = async (e) => {
     e.preventDefault(); if (!newGroupName || !newGroupAuthId) return;
     try {
       await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'groups'), { name: newGroupName, type: newGroupType, authId: newGroupAuthId.trim().toUpperCase(), password: newGroupPassword.trim(), limitType: newGroupLimitType, penaltyCount: 0, penaltyUntil: null, createdAt: new Date().toISOString() });
-      setNewGroupName(''); setNewGroupAuthId(''); setNewGroupPassword('kaiteki-user'); onStatusUpdate();
+      setNewGroupName(''); setNewGroupAuthId(''); setNewGroupPassword('kaiteki-user'); setNewGroupLimitType('20'); onStatusUpdate();
     } catch(e) { alert("追加失敗"); }
   };
   const handleDeleteGroup = async (id) => { if (window.confirm('削除しますか？')) { await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id)); onStatusUpdate(); } };
-  const updateGroupType = async (id, current, newType) => { if(current!==newType && window.confirm('変更しますか？')){ await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id), { type: newType }); onStatusUpdate(); } };
+  const updateGroupType = async (id, current, newType) => { if(current!==newType && window.confirm('区分を変更しますか？')){ await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id), { type: newType }); onStatusUpdate(); } };
   const toggleLimitType = async (id, currentType) => {
-    const types = ['20', '30', 'unlimited']; const next = types[(types.indexOf(currentType||'20')+1)%types.length];
-    if (window.confirm('変更しますか？')){ await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id), { limitType: next }); onStatusUpdate(); }
+    const types = ['20', '30', 'unlimited'];
+    const labels = { '20': '20時間/月', '30': '30時間/月', 'unlimited': '無制限' };
+    const next = types[(types.indexOf(currentType||'20')+1)%types.length];
+    if (window.confirm(`月間利用枠を「${labels[next]}」に変更しますか？`)){ await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id), { limitType: next }); onStatusUpdate(); }
   };
-  const updateGroupAuthId = async (id, cur, name) => { const n = window.prompt(`新しいID:`, cur); if (n && n.trim()!==cur){ await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id), { authId: n.trim().toUpperCase() }); onStatusUpdate(); } };
-  const updateGroupPassword = async (id, cur, name) => { const n = window.prompt(`新しいパスワード:`, cur||'kaiteki-user'); if (n && n.trim()!==''){ await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id), { password: n.trim() }); onStatusUpdate(); } };
+  const updateGroupAuthId = async (id, cur, name) => { const n = window.prompt(`【${name}】の新しいID:`, cur); if (n && n.trim()!==cur){ await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id), { authId: n.trim().toUpperCase() }); onStatusUpdate(); } };
+  const updateGroupPassword = async (id, cur, name) => { const n = window.prompt(`【${name}】の新しいパスワード:`, cur||'kaiteki-user'); if (n && n.trim()!==''){ await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id), { password: n.trim() }); onStatusUpdate(); } };
 
-  const addClosedPeriod = async (e) => {
-    e.preventDefault(); if (!closedStart) return;
-    const dates = [closedStart];
-    if (closedEnd && closedEnd !== closedStart) {
-      let cur = new Date(closedStart); const end = new Date(closedEnd);
-      while(true){ cur.setDate(cur.getDate()+1); if(cur>end)break; dates.push(formatDateStr(cur)); }
-    }
-    try {
-      const batch = writeBatch(db);
-      dates.forEach(d => {
-        batch.set(doc(collection(db, 'artifacts', appId, 'public', 'data', 'closed_days')), { 
-          date: d, startTime: closedStartTime || null, endTime: closedEndTime || null, reason: closedReason, createdAt: new Date().toISOString() 
-        });
-      });
-      await batch.commit(); 
-      setClosedStart(''); setClosedEnd(''); setClosedStartTime(''); setClosedEndTime(''); setClosedReason(''); onStatusUpdate();
-    } catch(e) { alert("保存失敗"); }
+  const toggleClosedWeekday = (dayIdx) => {
+    setClosedWeekdays(prev => prev.includes(dayIdx) ? prev.filter(d => d !== dayIdx) : [...prev, dayIdx].sort());
   };
+
+  // 提案A：曜日指定対応＆チャンク分割による安全一括登録
+  const addClosedPeriod = async (e) => {
+    e.preventDefault();
+    if (!closedStart) return;
+    if ((closedStartTime && !closedEndTime) || (!closedStartTime && closedEndTime)) {
+      return alert("時間帯指定をする場合は、開始時間と終了時間の両方を入力してください。");
+    }
+    if (closedStartTime && closedEndTime && closedStartTime >= closedEndTime) {
+      return alert("終了時間は開始時間より後に設定してください。");
+    }
+    if (closedWeekdays.length === 0) {
+      return alert("対象の曜日を1つ以上選択してください。");
+    }
+
+    const dates = [];
+    const startObj = parseLocalDate(closedStart);
+    const endObj = closedEnd ? parseLocalDate(closedEnd) : parseLocalDate(closedStart);
+    if (!startObj || !endObj || endObj < startObj) {
+      return alert("終了日は開始日以降の日付を指定してください。");
+    }
+
+    let cur = new Date(startObj.getTime());
+    while (cur <= endObj) {
+      if (closedWeekdays.includes(cur.getDay())) {
+        dates.push(formatDateStr(cur));
+      }
+      cur.setDate(cur.getDate() + 1);
+    }
+
+    if (dates.length === 0) {
+      return alert("指定された期間内に、選択された曜日の日付がありません。");
+    }
+    if (dates.length > 31 && !window.confirm(`対象日が ${dates.length}日分 あります。一括登録しますか？`)) {
+      return;
+    }
+
+    setIsSavingClosed(true);
+    try {
+      const CHUNK_SIZE = 400;
+      const closedCol = collection(db, 'artifacts', appId, 'public', 'data', 'closed_days');
+      for (let i = 0; i < dates.length; i += CHUNK_SIZE) {
+        const chunk = dates.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach(d => {
+          batch.set(doc(closedCol), { 
+            date: d, startTime: closedStartTime || null, endTime: closedEndTime || null, reason: closedReason, createdAt: new Date().toISOString() 
+          });
+        });
+        await batch.commit();
+      }
+      setClosedStart(''); setClosedEnd(''); setClosedStartTime(''); setClosedEndTime(''); setClosedReason('');
+      setClosedWeekdays([0, 1, 2, 3, 4, 5, 6]);
+      onStatusUpdate();
+    } catch(err) {
+      console.error(err);
+      alert("保存失敗");
+    } finally {
+      setIsSavingClosed(false);
+    }
+  };
+
   const removeClosedDay = async (id) => { if(window.confirm('解除しますか？')) { await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'closed_days', id)); onStatusUpdate(); } };
 
   const exportToCSV = () => {
@@ -1557,8 +1990,8 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
     const link = document.createElement("a"); link.href = URL.createObjectURL(new Blob([csvContent], {type:'text/csv;charset=utf-8;'})); link.download = `reservations.csv`; link.click();
   };
 
-  if (showPrintView) return <WeeklyPrintView reservations={reservations} closedDays={closedDays} weekStartStr={printWeekStart} onBack={() => setShowPrintView(false)} />;
-  if (showMonthlyPrintView) return <MonthlyPrintView reservations={reservations} closedDays={closedDays} monthStr={printMonthStr} onBack={() => setShowMonthlyPrintView(false)} />;
+  if (showPrintView) return <WeeklyPrintView reservations={reservations} closedDays={closedDays} operatingHours={operatingHours} weekStartStr={printWeekStart} onBack={() => setShowPrintView(false)} />;
+  if (showMonthlyPrintView) return <MonthlyPrintView reservations={reservations} closedDays={closedDays} operatingHours={operatingHours} monthStr={printMonthStr} onBack={() => setShowMonthlyPrintView(false)} />;
 
   return (
     <div className="space-y-12 animate-in fade-in duration-500 max-w-5xl mx-auto py-4 print:hidden">
@@ -1578,7 +2011,7 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
           </select>
         </div>
         <div className="space-y-4 max-h-96 overflow-y-auto pr-2">
-          {filteredReports.map(rep => (
+          {filteredReports.length === 0 ? <p className="text-center text-orange-300 py-8 font-bold text-sm">該当する報告はありません</p> : filteredReports.map(rep => (
             <div key={rep.id} className={`bg-white p-5 rounded-2xl border shadow-sm flex flex-col md:flex-row justify-between gap-4 ${rep.status === 'resolved' ? 'opacity-60 bg-gray-50' : 'border-orange-300 ring-2 ring-orange-100'}`}>
               <div className="flex-1 space-y-2">
                 <div className="flex items-center gap-3 flex-wrap">
@@ -1605,42 +2038,102 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
           </div>
         </div>
 
-        {/* 団体管理 */}
+        {/* 🟡① 休日・祝日の開館時間設定 */}
+        <div className="bg-white p-6 rounded-[2rem] border-2 border-teal-50 shadow-xl space-y-4">
+          <h3 className="font-bold text-lg flex items-center text-teal-900"><Clock className="w-5 h-5 mr-2 text-teal-600" /> 休日・祝日の開館時間設定</h3>
+          <p className="text-[11px] font-bold text-gray-500">土日・祝日の予約可能時間帯を設定します（タイムライン・規約画面に即時反映されます）。</p>
+          <div className="bg-teal-50/70 p-4 rounded-2xl border border-teal-100 space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="text-[10px] font-bold text-teal-700 block mb-1">開館時間</label>
+                <input type="time" step="1800" value={editOperatingHours.holidayStartTime} onChange={e => setEditOperatingHours({...editOperatingHours, holidayStartTime: e.target.value})} className="w-full border-2 border-teal-200 p-2.5 rounded-xl font-bold text-center bg-white outline-none focus:border-teal-500" />
+              </div>
+              <div>
+                <label className="text-[10px] font-bold text-teal-700 block mb-1">閉館時間</label>
+                <input type="time" step="1800" value={editOperatingHours.holidayEndTime} onChange={e => setEditOperatingHours({...editOperatingHours, holidayEndTime: e.target.value})} className="w-full border-2 border-teal-200 p-2.5 rounded-xl font-bold text-center bg-white outline-none focus:border-teal-500" />
+              </div>
+            </div>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => setEditOperatingHours({ holidayStartTime: '08:30', holidayEndTime: '17:00' })} className="flex-1 text-[10px] font-bold bg-white border border-teal-200 text-teal-700 py-1.5 rounded-lg hover:bg-teal-100">8:30〜17:00</button>
+              <button type="button" onClick={() => setEditOperatingHours({ holidayStartTime: '08:30', holidayEndTime: '21:00' })} className="flex-1 text-[10px] font-bold bg-white border border-teal-200 text-teal-700 py-1.5 rounded-lg hover:bg-teal-100">8:30〜21:00</button>
+            </div>
+            <button type="button" onClick={handleUpdateOperatingHours} className="w-full bg-teal-600 text-white py-2.5 rounded-xl font-bold text-sm hover:bg-teal-700 shadow-md active:scale-95 transition-all">開館時間を保存</button>
+          </div>
+        </div>
+
+        {/* 🟡③ ペナルティ停止日数の設定 */}
+        <div className="bg-white p-6 rounded-[2rem] border-2 border-red-50 shadow-xl space-y-4">
+          <h3 className="font-bold text-lg flex items-center text-red-900"><AlertOctagon className="w-5 h-5 mr-2 text-red-600" /> ペナルティ（予約停止）日数設定</h3>
+          <p className="text-[11px] font-bold text-gray-500">当日・無断キャンセルを繰り返した団体に対する自動予約停止日数を設定します。</p>
+          <div className="bg-red-50/70 p-4 rounded-2xl border border-red-100 space-y-4">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-bold text-red-800">2回目以降の停止日数</span>
+              <div className="flex items-center gap-2">
+                <input type="number" min="0" value={editPenaltySettings.secondPenaltyDays} onChange={e => setEditPenaltySettings({ ...editPenaltySettings, secondPenaltyDays: e.target.value })} className="w-20 text-center font-bold text-lg p-2 rounded-xl border-2 border-red-200 bg-white outline-none focus:border-red-500" />
+                <span className="text-sm font-bold text-red-800">日間</span>
+              </div>
+            </div>
+            <button type="button" onClick={handleUpdatePenaltySettings} className="w-full bg-red-600 text-white py-2.5 rounded-xl font-bold text-sm hover:bg-red-700 shadow-md active:scale-95 transition-all">ペナルティ日数を保存</button>
+          </div>
+        </div>
+
+        {/* 🟡② 団体管理（利用枠選択＆現在値バッジ復元） */}
         <div className="bg-white p-6 rounded-[2rem] border-2 border-indigo-50 shadow-xl space-y-6 lg:col-span-2">
           <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 border-b border-indigo-50 pb-4">
             <h3 className="font-bold text-lg flex items-center text-indigo-900"><Users className="w-5 h-5 mr-2" /> 利用団体の管理とペナルティ状況</h3>
+            <span className="text-[10px] font-bold text-gray-500 bg-gray-100 px-3 py-1 rounded-xl">推奨ID例: {nextIdGuides[newGroupType]}</span>
           </div>
           <form onSubmit={handleAddGroup} className="bg-indigo-50/30 p-5 rounded-2xl border border-indigo-100 grid grid-cols-1 sm:grid-cols-12 gap-4">
-             <div className="sm:col-span-3"><label className="text-[9px] font-black text-indigo-400">団体名 *</label><input required value={newGroupName} onChange={e=>setNewGroupName(e.target.value)} className="w-full border p-2 rounded" /></div>
-             <div className="sm:col-span-3"><label className="text-[9px] font-black text-indigo-400">区分</label><select value={newGroupType} onChange={e=>setNewGroupType(e.target.value)} className="w-full border p-2 rounded bg-white"><option value="external">一般</option><option value="employee">従業員</option><option value="mcc">部活</option><option value="soumu">総務</option></select></div>
-             <div className="sm:col-span-3"><label className="text-[9px] font-black text-indigo-400">ID *</label><input required value={newGroupAuthId} onChange={e=>setNewGroupAuthId(e.target.value)} className="w-full border p-2 rounded uppercase" /></div>
-             <div className="sm:col-span-3"><label className="text-[9px] font-black text-indigo-400">PASS *</label><input required value={newGroupPassword} onChange={e=>setNewGroupPassword(e.target.value)} className="w-full border p-2 rounded" /></div>
-             <div className="sm:col-span-12 flex justify-end"><button type="submit" className="bg-indigo-600 text-white px-8 py-2 rounded-xl font-bold text-sm">追加登録</button></div>
+             <div className="sm:col-span-3"><label className="text-[9px] font-black text-indigo-400">団体名 *</label><input required value={newGroupName} onChange={e=>setNewGroupName(e.target.value)} className="w-full border p-2 rounded-xl bg-white text-sm font-bold" /></div>
+             <div className="sm:col-span-2"><label className="text-[9px] font-black text-indigo-400">区分</label><select value={newGroupType} onChange={e=>setNewGroupType(e.target.value)} className="w-full border p-2 rounded-xl bg-white text-sm font-bold"><option value="external">一般</option><option value="employee">従業員</option><option value="mcc">部活</option><option value="soumu">総務</option></select></div>
+             <div className="sm:col-span-2"><label className="text-[9px] font-black text-indigo-400">ID * ({nextIdGuides[newGroupType]})</label><input required value={newGroupAuthId} onChange={e=>setNewGroupAuthId(e.target.value)} className="w-full border p-2 rounded-xl bg-white text-sm font-bold uppercase font-mono" /></div>
+             <div className="sm:col-span-2"><label className="text-[9px] font-black text-indigo-400">PASS *</label><input required value={newGroupPassword} onChange={e=>setNewGroupPassword(e.target.value)} className="w-full border p-2 rounded-xl bg-white text-sm font-bold font-mono" /></div>
+             <div className="sm:col-span-3"><label className="text-[9px] font-black text-indigo-400">月間利用枠</label><select value={newGroupLimitType} onChange={e=>setNewGroupLimitType(e.target.value)} className="w-full border p-2 rounded-xl bg-white text-sm font-bold"><option value="20">20時間/月 (標準)</option><option value="30">30時間/月 (拡張)</option><option value="unlimited">無制限 (免除)</option></select></div>
+             <div className="sm:col-span-12 flex justify-end"><button type="submit" className="bg-indigo-600 text-white px-8 py-2 rounded-xl font-bold text-sm hover:bg-indigo-700 shadow">追加登録</button></div>
           </form>
           <div className="space-y-4">
             <input type="text" placeholder="団体名/IDで検索..." value={groupSearchTerm} onChange={e => setGroupSearchTerm(e.target.value)} className="w-full p-2.5 border rounded-xl font-bold bg-gray-50/50" />
             <div className="max-h-80 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {filteredGroups.map(g => (
-                <div key={g.id} className={`flex flex-col bg-white p-3 rounded-xl border-2 ${g.penaltyCount > 0 ? 'border-red-300' : 'border-gray-100'}`}>
+              {filteredGroups.map(g => {
+                const lType = g.limitType || (g.isExemptFromLimit ? 'unlimited' : '20');
+                const limitBadge = lType === 'unlimited'
+                  ? { text: '無制限', cls: 'bg-yellow-100 text-yellow-800 border-yellow-200' }
+                  : lType === '30'
+                    ? { text: '30h/月', cls: 'bg-orange-100 text-orange-800 border-orange-200' }
+                    : { text: '20h/月', cls: 'bg-gray-100 text-gray-700 border-gray-200' };
+                const isSuspended = g.penaltyUntil && new Date(g.penaltyUntil) > new Date();
+                return (
+                <div key={g.id} className={`flex flex-col bg-white p-3 rounded-xl border-2 ${isSuspended ? 'border-red-400 bg-red-50/30' : g.penaltyCount > 0 ? 'border-red-200' : 'border-gray-100'}`}>
                    <div className="flex justify-between items-start mb-2">
-                     <div className="flex flex-col w-full">
-                       <span className="text-sm font-black truncate">{g.name}</span>
+                     <div className="flex flex-col w-full min-w-0">
+                       <span className="text-sm font-black truncate" title={g.name}>{g.name}</span>
                        <div className="flex items-center gap-1 mt-1 flex-wrap">
-                         <select value={g.type} onChange={e => updateGroupType(g.id, g.type, e.target.value)} className="text-[9px] font-black px-1 rounded bg-gray-100"><option value="mcc">部活</option><option value="employee">従業員</option><option value="external">一般</option><option value="soumu">総務</option></select>
-                         <span onClick={() => updateGroupAuthId(g.id, g.authId, g.name)} className="text-[9px] font-mono cursor-pointer bg-gray-100 px-1 rounded">ID:{g.authId}</span>
+                         <select value={g.type} onChange={e => updateGroupType(g.id, g.type, e.target.value)} className="text-[9px] font-black px-1 py-0.5 rounded bg-gray-100"><option value="mcc">部活</option><option value="employee">従業員</option><option value="external">一般</option><option value="soumu">総務</option></select>
+                         <span onClick={() => updateGroupAuthId(g.id, g.authId, g.name)} className="text-[9px] font-mono cursor-pointer bg-gray-100 hover:bg-blue-100 px-1.5 py-0.5 rounded">ID:{g.authId}</span>
+                         <span onClick={() => toggleLimitType(g.id, lType)} className={`text-[9px] font-black px-1.5 py-0.5 rounded border cursor-pointer hover:brightness-95 ${limitBadge.cls}`} title="クリックで利用枠を切替">{limitBadge.text}</span>
                        </div>
                        <div className="mt-1 flex justify-between items-center bg-gray-50 border rounded p-1">
-                          <span className="text-[9px]">PASS: {g.password}</span><button onClick={()=>updateGroupPassword(g.id, g.password, g.name)} className="text-[9px] text-blue-600">変更</button>
+                          <span className="text-[9px] truncate">PASS: <span className="font-mono">{g.password || 'kaiteki-user'}</span></span><button onClick={()=>updateGroupPassword(g.id, g.password, g.name)} className="text-[9px] text-blue-600 font-bold shrink-0 ml-1">変更</button>
                        </div>
                      </div>
-                     <div className="flex flex-col gap-1 ml-1 items-end">
-                       <button onClick={()=>toggleLimitType(g.id, g.limitType)} className="text-gray-400"><Lock className="w-4 h-4" /></button>
-                       <button onClick={()=>handleDeleteGroup(g.id)} className="text-red-300"><Trash2 className="w-4 h-4" /></button>
+                     <div className="flex flex-col gap-1 ml-1 items-end shrink-0">
+                       <button onClick={()=>toggleLimitType(g.id, lType)} className="p-1 hover:bg-gray-100 rounded" title="月間利用枠を切替">
+                         {lType === 'unlimited' ? <Unlock className="w-4 h-4 text-yellow-500" /> : lType === '30' ? <Clock className="w-4 h-4 text-orange-500" /> : <Lock className="w-4 h-4 text-gray-400" />}
+                       </button>
+                       <button onClick={()=>handleDeleteGroup(g.id)} className="text-red-300 hover:text-red-600 p-1"><Trash2 className="w-4 h-4" /></button>
                      </div>
                    </div>
-                   {g.penaltyCount > 0 && <div className="mt-auto p-2 rounded bg-red-100 text-[10px] text-red-800 flex justify-between items-center"><span>ペナルティ: {g.penaltyCount}回</span><button onClick={()=>handleResetPenalty(g.id, g.name)} className="bg-white px-2 py-0.5 rounded text-red-600 font-bold">解除</button></div>}
+                   {g.penaltyCount > 0 && (
+                     <div className="mt-auto p-2 rounded bg-red-100 text-[10px] text-red-800 flex justify-between items-center">
+                       <div>
+                         <span className="font-bold">ペナルティ: {g.penaltyCount}回</span>
+                         {isSuspended && <span className="block text-[9px]">停止: ~{formatDateStr(new Date(g.penaltyUntil))}</span>}
+                       </div>
+                       <button onClick={()=>handleResetPenalty(g.id, g.name)} className="bg-white px-2 py-0.5 rounded text-red-600 font-bold border border-red-200">解除</button>
+                     </div>
+                   )}
                 </div>
-              ))}
+              )})}
             </div>
           </div>
         </div>
@@ -1685,61 +2178,108 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
           </div>
         </div>
 
-        {/* 印刷・休館設定 */}
+        {/* 印刷 */}
         <div className="bg-white p-6 rounded-[2rem] border-2 border-blue-50 shadow-xl space-y-4 lg:col-span-2">
           <h3 className="font-bold text-lg flex items-center text-blue-900"><Printer className="mr-2 w-5 h-5"/> 予定表の印刷</h3>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            <div className="bg-blue-50 p-5 rounded-2xl border"><input type="date" value={printWeekStart} onChange={e=>setPrintWeekStart(e.target.value)} className="border p-3 w-full mb-2 rounded" /><button onClick={()=>setShowPrintView(true)} className="bg-blue-600 text-white p-3 w-full rounded font-bold">7日間の印刷プレビュー</button></div>
-            <div className="bg-indigo-50 p-5 rounded-2xl border"><input type="month" value={printMonthStr} onChange={e=>setPrintMonthStr(e.target.value)} className="border p-3 w-full mb-2 rounded" /><button onClick={()=>setShowMonthlyPrintView(true)} className="bg-indigo-600 text-white p-3 w-full rounded font-bold">月間の印刷プレビュー</button></div>
+            <div className="bg-blue-50 p-5 rounded-2xl border"><input type="date" value={printWeekStart} onChange={e=>setPrintWeekStart(e.target.value)} className="border p-3 w-full mb-2 rounded bg-white font-bold" /><button onClick={()=>setShowPrintView(true)} className="bg-blue-600 text-white p-3 w-full rounded font-bold hover:bg-blue-700">7日間の印刷プレビュー</button></div>
+            <div className="bg-indigo-50 p-5 rounded-2xl border"><input type="month" value={printMonthStr} onChange={e=>setPrintMonthStr(e.target.value)} className="border p-3 w-full mb-2 rounded bg-white font-bold" /><button onClick={()=>setShowMonthlyPrintView(true)} className="bg-indigo-600 text-white p-3 w-full rounded font-bold hover:bg-indigo-700">月間の印刷プレビュー</button></div>
           </div>
         </div>
 
+        {/* 提案A：曜日指定でのメンテナンス・休館日一括登録 */}
         <div className="bg-white p-6 rounded-[2rem] border-2 border-red-50 shadow-xl space-y-4 lg:col-span-2">
           <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-            <h3 className="font-bold text-lg flex items-center text-red-900"><Ban className="w-5 h-5 mr-2" /> メンテナンス・休館日の登録</h3>
+            <h3 className="font-bold text-lg flex items-center text-red-900"><Ban className="w-5 h-5 mr-2" /> メンテナンス・休館日の登録（曜日指定一括対応）</h3>
             <p className="text-[10px] font-bold text-gray-500">※時間を指定しない場合は「終日休館」となります。</p>
           </div>
           <form onSubmit={addClosedPeriod} className="space-y-4 bg-red-50/50 p-4 rounded-2xl border border-red-100">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div><label className="text-[10px] font-bold text-red-700">開始日 *</label><input type="date" required value={closedStart} onChange={e=>setClosedStart(e.target.value)} className="w-full border p-2 rounded" /></div>
-              <div><label className="text-[10px] font-bold text-red-700">終了日 (連続の場合)</label><input type="date" value={closedEnd} onChange={e=>setClosedEnd(e.target.value)} className="w-full border p-2 rounded" /></div>
-              <div><label className="text-[10px] font-bold text-red-700">開始時間 (空欄で終日)</label><input type="time" value={closedStartTime} onChange={e=>setClosedStartTime(e.target.value)} className="w-full border p-2 rounded" /></div>
-              <div><label className="text-[10px] font-bold text-red-700">終了時間 (空欄で終日)</label><input type="time" value={closedEndTime} onChange={e=>setClosedEndTime(e.target.value)} className="w-full border p-2 rounded" /></div>
+              <div><label className="text-[10px] font-bold text-red-700">開始日 *</label><input type="date" required value={closedStart} onChange={e=>setClosedStart(e.target.value)} className="w-full border p-2 rounded-xl bg-white font-bold" /></div>
+              <div><label className="text-[10px] font-bold text-red-700">終了日 (期間一括の場合)</label><input type="date" min={closedStart || undefined} value={closedEnd} onChange={e=>setClosedEnd(e.target.value)} className="w-full border p-2 rounded-xl bg-white font-bold" /></div>
+              <div><label className="text-[10px] font-bold text-red-700">開始時間 (空欄で終日)</label><input type="time" value={closedStartTime} onChange={e=>setClosedStartTime(e.target.value)} className="w-full border p-2 rounded-xl bg-white font-bold" /></div>
+              <div><label className="text-[10px] font-bold text-red-700">終了時間 (空欄で終日)</label><input type="time" value={closedEndTime} onChange={e=>setClosedEndTime(e.target.value)} className="w-full border p-2 rounded-xl bg-white font-bold" /></div>
             </div>
-            <div className="flex gap-4 items-end">
-              <div className="flex-1"><label className="text-[10px] font-bold text-red-700">理由 (任意)</label><input type="text" placeholder="例：ワックスがけ" value={closedReason} onChange={e=>setClosedReason(e.target.value)} className="w-full border p-2 rounded" /></div>
-              <button type="submit" className="bg-red-600 text-white px-8 py-2.5 rounded font-bold">登録</button>
+
+            {/* 曜日フィルター */}
+            <div className="space-y-2 pt-2 border-t border-red-100">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-[10px] font-bold text-red-700">対象曜日（期間内の該当曜日のみ登録）</label>
+                <div className="flex gap-1.5">
+                  <button type="button" onClick={() => setClosedWeekdays([1, 2, 3, 4, 5])} className="text-[10px] font-bold bg-white border border-red-200 text-red-700 px-2.5 py-1 rounded-lg hover:bg-red-100">平日のみ (月〜金)</button>
+                  <button type="button" onClick={() => setClosedWeekdays([0, 6])} className="text-[10px] font-bold bg-white border border-red-200 text-red-700 px-2.5 py-1 rounded-lg hover:bg-red-100">土日のみ</button>
+                  <button type="button" onClick={() => setClosedWeekdays([0, 1, 2, 3, 4, 5, 6])} className="text-[10px] font-bold bg-white border border-red-200 text-red-700 px-2.5 py-1 rounded-lg hover:bg-red-100">全曜日</button>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {WEEKDAY_LABELS.map((label, idx) => {
+                  const active = closedWeekdays.includes(idx);
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => toggleClosedWeekday(idx)}
+                      className={`w-10 h-10 rounded-xl font-black text-xs transition-all border-2 ${active ? 'bg-red-600 text-white border-red-600 shadow-sm' : 'bg-white text-gray-400 border-gray-200 hover:border-red-300'}`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-4 items-stretch sm:items-end">
+              <div className="flex-1"><label className="text-[10px] font-bold text-red-700">理由 (任意)</label><input type="text" placeholder="例：グラウジーズ固定枠 / ワックスがけ" value={closedReason} onChange={e=>setClosedReason(e.target.value)} className="w-full border p-2.5 rounded-xl bg-white font-bold" /></div>
+              <button type="submit" disabled={isSavingClosed} className="bg-red-600 text-white px-8 py-2.5 rounded-xl font-bold hover:bg-red-700 shadow-md disabled:bg-gray-300 flex items-center justify-center">
+                {isSavingClosed ? <Loader2 className="w-4 h-4 animate-spin" /> : '一括登録'}
+              </button>
             </div>
           </form>
           <div className="pt-4 border-t border-red-50">
-             <div className="max-h-32 overflow-y-auto space-y-2">
+             <div className="max-h-40 overflow-y-auto space-y-2">
               {closedDays.sort((a,b)=>String(a.date || "").localeCompare(String(b.date || ""))).map(cd => (
                 <div key={cd.id} className="flex justify-between items-center bg-red-50 p-2 rounded border border-red-100 text-xs">
                   <span className="font-bold text-red-800">{cd.date} {cd.startTime ? `(${cd.startTime}~${cd.endTime})` : '(終日)'} {cd.reason}</span>
                   <button onClick={()=>removeClosedDay(cd.id)} className="text-red-500 bg-white p-1 rounded border hover:bg-red-100"><X className="w-4 h-4"/></button>
                 </div>
               ))}
+              {closedDays.length === 0 && <p className="text-xs text-gray-400 font-bold">登録されていません</p>}
             </div>
           </div>
         </div>
       </div>
       
-      {/* 予約リスト */}
+      {/* 🟡④ 全予約リスト（月別フィルター復元） */}
       <section className="mt-12">
+        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-4 gap-2">
+          <h3 className="font-bold text-xl text-blue-900 flex items-center"><Calendar className="mr-2 w-6 h-6" /> 全予約リスト（{filteredAndSortedReservations.length}件）</h3>
+        </div>
         <div className="flex flex-col sm:flex-row gap-4 mb-6 bg-blue-50 p-4 rounded-2xl">
-          <select value={resFilterPeriod} onChange={e => setResFilterPeriod(e.target.value)} className="flex-1 p-2 rounded"><option value="upcoming">今日以降</option><option value="all">すべて</option></select>
-          <select value={resFilterGroup} onChange={e => setResFilterGroup(e.target.value)} className="flex-1 p-2 rounded"><option value="all">全団体</option>{groups.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}</select>
+          <select value={resFilterPeriod} onChange={e => setResFilterPeriod(e.target.value)} className="flex-1 p-2.5 rounded-xl font-bold bg-white border border-blue-100">
+            {periodOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+          </select>
+          <select value={resFilterGroup} onChange={e => setResFilterGroup(e.target.value)} className="flex-1 p-2.5 rounded-xl font-bold bg-white border border-blue-100">
+            <option value="all">すべての団体</option>
+            {groups.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
+          </select>
         </div>
         <div className="space-y-4">
-          {filteredAndSortedReservations.map(res => (
+          {filteredAndSortedReservations.length === 0 ? <p className="text-center text-gray-400 py-8 font-bold">該当する予約はありません</p> : filteredAndSortedReservations.map(res => (
             <div key={res.id} className={`bg-white p-6 rounded-3xl border flex flex-col md:flex-row justify-between gap-4 ${res.status === 'cancelled' ? 'opacity-60 bg-gray-50' : ''}`}>
               <div className="flex-1 space-y-1">
-                <div className="font-black text-xl">{res.date} <span className="text-blue-600">({res.startTime}-{res.endTime})</span> {res.status==='cancelled'&&<span className="text-[10px] bg-red-100 text-red-600 px-2 py-1 rounded-full">キャンセル済</span>}</div>
-                <div className="text-sm font-bold text-gray-600">{res.place} | {res.name}</div>
+                <div className="font-black text-xl">
+                  {res.date} <span className="text-blue-600">({res.startTime}-{res.endTime})</span>{' '}
+                  {res.status === 'cancelled' && (
+                    <span className="text-[10px] bg-red-100 text-red-600 px-2 py-1 rounded-full">
+                      キャンセル済（{isQuotaConsuming(res) ? '枠消費中' : '枠戻し済'}：{res.cancelReason || '-'}）
+                    </span>
+                  )}
+                </div>
+                <div className="text-sm font-bold text-gray-600">{res.place} {res.courts ? `(${Array.isArray(res.courts) ? res.courts.join(', ') : res.courts})` : ''} | {res.name}</div>
               </div>
-              <div className="flex gap-2">
-                {res.status === 'cancelled' ? <button onClick={()=>updateReservationStatus(res.id, 'approved')} className="bg-blue-50 text-blue-700 px-4 py-2 rounded">復元</button> : <button onClick={()=>updateReservationStatus(res.id, 'cancelled')} className="bg-yellow-50 text-yellow-700 px-4 py-2 rounded">取消</button>}
-                <button onClick={()=>deleteReservationPermanent(res.id)} className="bg-red-50 text-red-600 px-4 py-2 rounded">消去</button>
+              <div className="flex gap-2 items-center">
+                {res.status === 'cancelled' ? <button onClick={()=>updateReservationStatus(res.id, 'approved')} className="bg-blue-50 text-blue-700 font-bold text-xs px-4 py-2 rounded-xl border border-blue-200">復元</button> : <button onClick={()=>updateReservationStatus(res.id, 'cancelled')} className="bg-yellow-50 text-yellow-700 font-bold text-xs px-4 py-2 rounded-xl border border-yellow-200">取消(枠消費)</button>}
+                <button onClick={()=>deleteReservationPermanent(res.id)} className="bg-red-50 text-red-600 font-bold text-xs px-4 py-2 rounded-xl border border-red-200">完全消去</button>
               </div>
             </div>
           ))}
@@ -1749,66 +2289,381 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
   );
 }
 
-function WeeklyPrintView({ reservations, closedDays, weekStartStr, onBack }) {
-  const weekStart = new Date(weekStartStr);
-  const displayDays = Array.from({ length: 7 }, (_, i) => { const d = new Date(weekStart); d.setDate(weekStart.getDate() + i); return formatDateStr(d); });
-  const closedDateStrs = closedDays.map(cd => cd.date);
-  useEffect(() => { const s = document.createElement('style'); s.innerHTML = `@page{size:A3 landscape;margin:10mm;}@media print{*{print-color-adjust:exact;}body{background:white;}td{padding:2px;font-size:10px;}}`; document.head.appendChild(s); return ()=>document.head.removeChild(s); }, []);
+// --- 7日間印刷ビュー ---
+function WeeklyPrintView({ reservations, closedDays, operatingHours, weekStartStr, onBack }) {
+  const weekStart = parseLocalDate(weekStartStr) || new Date();
+  const displayDays = Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(weekStart);
+    d.setDate(weekStart.getDate() + i);
+    return formatDateStr(d);
+  });
+
+  useEffect(() => {
+    const style = document.createElement('style');
+    style.innerHTML = `
+      @page { size: A3 landscape; margin: 10mm; }
+      @media print {
+        * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+        body { background-color: white !important; }
+        table { page-break-inside: auto; }
+        tr { page-break-inside: avoid; page-break-after: auto; }
+        td, th { padding: 2px !important; font-size: 10px !important; line-height: 1.2 !important; }
+      }
+    `;
+    document.head.appendChild(style);
+    return () => document.head.removeChild(style);
+  }, []);
 
   return (
     <div className="space-y-6 print:space-y-0">
-      <div className="flex justify-between bg-white p-6 rounded shadow print:hidden"><button onClick={onBack} className="border p-2 rounded">戻る</button><button onClick={()=>window.print()} className="bg-blue-600 text-white p-2 rounded">印刷</button></div>
-      <div className="bg-white p-4 font-sans">
-        <h2 className="text-xl font-bold text-center mb-4">KAITEKIケミカル体育館 週間予定表</h2>
-        <table className="w-full border-collapse border-[3px] border-black text-[10px]">
-          <thead>
-             <tr className="border-b-[3px] border-black bg-gray-100">
-               <th className="border-r-[3px] border-black w-[7%]">日付</th><th className="border-r-[3px] border-black w-[9%]">施設</th>
-               {TIME_SLOTS.map(t=><th key={t} className="border-r border-gray-300 font-mono text-[8px]">{t.replace(/^0/,'')}</th>)}
-             </tr>
-          </thead>
-          <tbody>
-             {displayDays.map((d, dIdx) => (
-                <React.Fragment key={d}>
-                  {RESOURCES.map((res, rIdx) => (
-                    <tr key={`${d}-${res.id}`} className={rIdx === RESOURCES.length-1 ? 'border-b-[3px] border-black' : 'border-b border-gray-300'}>
-                       {rIdx===0 && <td rowSpan={RESOURCES.length} className="border-r-[3px] border-black text-center font-bold bg-white text-sm">{d}</td>}
-                       <td className="border-r-[3px] border-black text-center font-bold bg-white text-[10px]">{res.id}</td>
-                       {(() => {
-                          const cells=[]; let cIndex=0;
-                          while(cIndex < TIME_SLOTS.length) {
-                             const match = reservations.find(r => r.date===d && r.status!=='cancelled' && isTimeOverlapping(TIME_SLOTS[cIndex], END_TIMES[cIndex], r.startTime, r.endTime) && ((res.type==='体育館'&&String(r.courts||"").includes(res.id))||(res.type==='多目的室'&&String(r.place||"").includes('多目的室'))));
-                             if(match) {
-                                let span=1; let n=cIndex+1; while(n<TIME_SLOTS.length && isTimeOverlapping(TIME_SLOTS[n], END_TIMES[n], match.startTime, match.endTime)) {span++;n++;}
-                                cells.push(<td key={TIME_SLOTS[cIndex]} colSpan={span} className="border-r border-gray-300 p-0 relative"><div className="absolute inset-0 bg-blue-200"></div><span className="absolute inset-0 flex items-center justify-center font-bold text-[9px] z-20">{match.name}</span></td>);
-                                cIndex+=span;
-                             } else { cells.push(<td key={TIME_SLOTS[cIndex]} className="border-r border-gray-300"></td>); cIndex++; }
-                          } return cells;
-                       })()}
-                    </tr>
-                  ))}
-                </React.Fragment>
-             ))}
-          </tbody>
-        </table>
+      <div className="flex justify-between items-center print:hidden bg-white p-6 rounded-2xl shadow-xl border-2 border-blue-100">
+        <div className="flex items-center space-x-3">
+          <Printer className="w-8 h-8 text-blue-600" />
+          <div>
+            <h3 className="text-xl font-bold">掲示用 7日間予定表 (印刷)</h3>
+            <p className="text-xs text-gray-500 font-bold">自動的にA3横向き設定になっています。</p>
+          </div>
+        </div>
+        <div className="flex space-x-3">
+          <button onClick={onBack} className="px-6 py-2 font-bold text-gray-500 border rounded-xl hover:bg-gray-50">管理画面に戻る</button>
+          <button onClick={() => window.print()} className="bg-blue-600 text-white px-8 py-2.5 rounded-xl font-bold shadow-lg hover:bg-blue-700 transition-all">印刷する</button>
+        </div>
+      </div>
+
+      <div className="bg-white p-4 min-h-[800px] font-sans print:p-0 print:min-h-0 overflow-x-auto">
+        <div className="text-center mb-6 print:mb-2">
+          <h2 className="text-2xl print:text-lg font-bold border-b-[3px] border-black inline-block px-12 pb-2 tracking-widest">KAITEKIケミカル体育館 利用予定表 (7日間)</h2>
+          <p className="text-base print:text-sm font-bold mt-2">{displayDays[0]} 〜 {displayDays[6]}</p>
+        </div>
+
+        <div className="border-[3px] border-black bg-white min-w-[900px]">
+          <table className="w-full table-fixed border-collapse text-[10px]">
+            <thead>
+              <tr className="bg-gray-100 border-b-[3px] border-black">
+                <th className="border-r-[3px] border-black p-1 w-[8%] font-bold text-gray-800">日付</th>
+                <th className="border-r-[3px] border-black p-1 w-[10%] font-bold text-gray-800">施設 / コート</th>
+                {TIME_SLOTS.map((t, i) => (
+                  <th key={t} className={`p-0.5 font-mono text-[8px] sm:text-[9px] font-bold text-gray-800 border-gray-300 ${i < TIME_SLOTS.length - 1 ? 'border-r' : ''}`}>
+                    {t.replace(/^0/, '')}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {displayDays.map((d, dayIndex) => {
+                const dateObj = parseLocalDate(d) || new Date();
+                const dayClosures = closedDays.filter(cd => cd.date === d);
+                const isAllClosed = dayClosures.some(cd => !cd.startTime || !cd.endTime);
+                const isPartiallyClosed = dayClosures.length > 0 && !isAllClosed;
+                const { open, close } = getOperatingHoursForDate(d, operatingHours);
+
+                const dayLabel = `${String(d || "").split('-')[1]}/${String(d || "").split('-')[2]} (${WEEKDAY_LABELS[dateObj.getDay()]})`;
+                const isHol = isHoliday(d);
+                const dayColor = dateObj.getDay() === 0 || isHol ? 'text-red-600' : dateObj.getDay() === 6 ? 'text-blue-600' : 'text-gray-900';
+
+                return (
+                  <React.Fragment key={d}>
+                    {RESOURCES.map((res, rIndex) => {
+                      const isLastResource = rIndex === RESOURCES.length - 1;
+                      return (
+                        <tr key={`${d}-${res.id}`} className={`h-7 sm:h-8 ${isLastResource && dayIndex < displayDays.length - 1 ? 'border-b-[3px] border-black' : 'border-b border-gray-300'}`}>
+                          {rIndex === 0 && (
+                            <td rowSpan={RESOURCES.length} className={`border-r-[3px] border-black p-1 text-center font-bold bg-white ${dayColor} text-sm whitespace-nowrap`}>
+                              {dayLabel}
+                              {isHol && <span className="text-[10px] text-red-500 ml-1">祝</span>}
+                              {isAllClosed && <div className="text-[10px] text-red-500 mt-2 font-black">【休館】</div>}
+                              {isPartiallyClosed && <div className="text-[8px] text-orange-500 mt-2 font-black">一部制限あり</div>}
+                            </td>
+                          )}
+                          <td className="border-r-[3px] border-black p-1 font-bold bg-white text-gray-800 whitespace-nowrap text-center text-[10px] print:text-[8px]">
+                            {res.id === '多目的室' ? '多目的室' : `コート${res.id} `}
+                            {res.id !== '多目的室' && <span className="text-[8px] text-gray-400 print:text-[6px]">({['A', 'B', 'C'].includes(res.id) ? '用具' : '入口'})</span>}
+                          </td>
+
+                          {(() => {
+                            const cells = [];
+                            let cIndex = 0;
+                            while (cIndex < TIME_SLOTS.length) {
+                              const start = TIME_SLOTS[cIndex];
+                              const end = END_TIMES[cIndex];
+                              const isLastSlot = cIndex === TIME_SLOTS.length - 1;
+                              const isOutside = start < open || end > close;
+
+                              const isClosedSlot = dayClosures.some(cd => {
+                                if (!cd.startTime || !cd.endTime) return true;
+                                return isTimeOverlapping(start, end, cd.startTime, cd.endTime);
+                              });
+
+                              const matchingRes = reservations.find(r => {
+                                if (r.date !== d || r.status === 'cancelled') return false;
+                                if (!isTimeOverlapping(start, end, r.startTime, r.endTime)) return false;
+                                const hasCourt = Array.isArray(r.courts) ? r.courts.includes(res.id) : String(r.courts || "").includes(res.id);
+                                if (res.type === '体育館' && String(r.place || "").includes('体育館') && hasCourt) return true;
+                                if (res.type === '多目的室' && String(r.place || "").includes('多目的室')) return true;
+                                return false;
+                              });
+
+                              if (isOutside) {
+                                cells.push(<td key={start} className={`border-gray-300 ${!isLastSlot ? 'border-r' : ''} bg-slate-200`}></td>);
+                                cIndex++;
+                              } else if (isClosedSlot) {
+                                cells.push(<td key={start} className={`border-gray-300 ${!isLastSlot ? 'border-r' : ''} bg-[repeating-linear-gradient(45deg,rgba(0,0,0,0.05),rgba(0,0,0,0.05)_4px,rgba(255,0,0,0.2)_4px,rgba(255,0,0,0.2)_8px)]`}></td>);
+                                cIndex++;
+                              } else if (matchingRes) {
+                                let span = 1;
+                                let nextIndex = cIndex + 1;
+                                while (nextIndex < TIME_SLOTS.length) {
+                                  const nextStart = TIME_SLOTS[nextIndex];
+                                  const nextEnd = END_TIMES[nextIndex];
+                                  const nextOutside = nextStart < open || nextEnd > close;
+                                  const nextClosed = dayClosures.some(cd => !cd.startTime || !cd.endTime || isTimeOverlapping(nextStart, nextEnd, cd.startTime, cd.endTime));
+                                  if (!nextOutside && !nextClosed && isTimeOverlapping(nextStart, nextEnd, matchingRes.startTime, matchingRes.endTime)) {
+                                    span++;
+                                    nextIndex++;
+                                  } else {
+                                    break;
+                                  }
+                                }
+
+                                const bgColor = matchingRes.userType === 'mcc' ? 'bg-purple-200' : matchingRes.userType === 'employee' ? 'bg-blue-200' : matchingRes.userType === 'soumu' ? 'bg-gray-300' : 'bg-green-200';
+                                const isLastSpanSlot = (cIndex + span - 1) === TIME_SLOTS.length - 1;
+
+                                cells.push(
+                                  <td key={start} colSpan={span} className={`p-0 relative border-gray-300 ${!isLastSpanSlot ? 'border-r' : ''}`}>
+                                    <div className={`absolute inset-0 flex ${bgColor}`}>
+                                      {Array.from({ length: span }).map((_, i) => (
+                                        <div key={i} className={`flex-1 ${i < span - 1 ? 'border-r border-gray-300/50' : ''}`}></div>
+                                      ))}
+                                    </div>
+                                    <div className="absolute inset-0 border-[2px] border-black pointer-events-none z-10"></div>
+                                    <div className="absolute inset-0 flex items-center justify-center p-0.5 overflow-hidden z-20">
+                                      <span className="font-bold text-black leading-tight text-center break-words text-[9px] sm:text-[10px] bg-white/60 px-1 rounded shadow-sm">
+                                        {matchingRes.name}
+                                      </span>
+                                    </div>
+                                  </td>
+                                );
+                                cIndex += span;
+                              } else {
+                                cells.push(<td key={start} className={`border-gray-300 ${!isLastSlot ? 'border-r' : ''}`}></td>);
+                                cIndex++;
+                              }
+                            }
+                            return cells;
+                          })()}
+                        </tr>
+                      );
+                    })}
+                  </React.Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="mt-6 flex justify-between items-end text-[12px] font-bold text-gray-600">
+          <div className="flex flex-wrap gap-6">
+            <span className="flex items-center"><span className="w-4 h-4 bg-purple-200 border-2 border-black inline-block mr-2"></span>会社の部活</span>
+            <span className="flex items-center"><span className="w-4 h-4 bg-blue-200 border-2 border-black inline-block mr-2"></span>従業員</span>
+            <span className="flex items-center"><span className="w-4 h-4 bg-green-200 border-2 border-black inline-block mr-2"></span>一般・団体</span>
+            <span className="flex items-center"><span className="w-4 h-4 bg-gray-300 border-2 border-black inline-block mr-2"></span>総務</span>
+          </div>
+          <div>出力日時: {new Date().toLocaleString()}</div>
+        </div>
       </div>
     </div>
   );
 }
 
-function MonthlyPrintView({ reservations, closedDays, monthStr, onBack }) {
-  const [y, m] = String(monthStr||"").split('-'); const days = getDaysInMonth(y, m);
-  const displayDays = Array.from({length:days}, (_,i) => formatDateStr(new Date(y, m-1, i+1)));
-  useEffect(() => { const s = document.createElement('style'); s.innerHTML = `@page{size:A3 landscape;margin:10mm;}@media print{*{print-color-adjust:exact;}body{background:white;}td{padding:2px;font-size:10px;}}`; document.head.appendChild(s); return ()=>document.head.removeChild(s); }, []);
+// --- 月間印刷ビュー ---
+function MonthlyPrintView({ reservations, closedDays, operatingHours, monthStr, onBack }) {
+  const [yearStr, mStr] = String(monthStr || "").split('-');
+  const year = parseInt(yearStr, 10) || new Date().getFullYear();
+  const month = parseInt(mStr, 10) || (new Date().getMonth() + 1);
+
+  const daysInMonth = getDaysInMonth(year, month);
+  const displayDays = Array.from({ length: daysInMonth }, (_, i) => {
+    return formatDateStr(new Date(year, month - 1, i + 1));
+  });
+
+  useEffect(() => {
+    const style = document.createElement('style');
+    style.innerHTML = `
+      @page { size: A3 landscape; margin: 10mm; }
+      @media print {
+        * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+        body { background-color: white !important; }
+        table { page-break-inside: auto; }
+        tr { page-break-inside: avoid; page-break-after: auto; }
+        td, th { padding: 2px !important; font-size: 10px !important; line-height: 1.2 !important; }
+      }
+    `;
+    document.head.appendChild(style);
+    return () => document.head.removeChild(style);
+  }, []);
+
   return (
     <div className="space-y-6 print:space-y-0">
-      <div className="flex justify-between bg-white p-6 rounded shadow print:hidden"><button onClick={onBack} className="border p-2 rounded">戻る</button><button onClick={()=>window.print()} className="bg-indigo-600 text-white p-2 rounded">印刷</button></div>
-      <div className="bg-white p-4 font-sans"><h2 className="text-xl font-bold text-center mb-4">月間予定表 ({y}年{m}月)</h2></div>
+      <div className="flex justify-between items-center print:hidden bg-white p-6 rounded-2xl shadow-xl border-2 border-indigo-100">
+        <div className="flex items-center space-x-3">
+          <Printer className="w-8 h-8 text-indigo-600" />
+          <div>
+            <h3 className="text-xl font-bold">管理者 確認用 予定表 (月間タイムライン)</h3>
+            <p className="text-xs text-gray-500 font-bold">自動的にA3横向き設定になっています。</p>
+          </div>
+        </div>
+        <div className="flex space-x-3">
+          <button onClick={onBack} className="px-6 py-2 font-bold text-gray-500 border rounded-xl hover:bg-gray-50">管理画面に戻る</button>
+          <button onClick={() => window.print()} className="bg-indigo-600 text-white px-8 py-2.5 rounded-xl font-bold shadow-lg hover:bg-indigo-700 transition-all">印刷する</button>
+        </div>
+      </div>
+
+      <div className="bg-white p-4 min-h-[800px] font-sans print:p-0 print:min-h-0 overflow-x-auto">
+        <div className="text-center mb-6 print:mb-2">
+          <h2 className="text-2xl print:text-lg font-bold border-b-[3px] border-black inline-block px-12 pb-2 tracking-widest">KAITEKIケミカル体育館 月間予定表 ({year}年{month}月)</h2>
+        </div>
+
+        <div className="border-[3px] border-black bg-white min-w-[900px]">
+          <table className="w-full table-fixed border-collapse text-[10px]">
+            <thead>
+              <tr className="bg-gray-100 border-b-[3px] border-black">
+                <th className="border-r-[3px] border-black p-1 w-[8%] font-bold text-gray-800">日付</th>
+                <th className="border-r-[3px] border-black p-1 w-[10%] font-bold text-gray-800">施設 / コート</th>
+                {TIME_SLOTS.map((t, i) => (
+                  <th key={t} className={`p-0.5 font-mono text-[8px] sm:text-[9px] font-bold text-gray-800 border-gray-300 ${i < TIME_SLOTS.length - 1 ? 'border-r' : ''}`}>
+                    {t.replace(/^0/, '')}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {displayDays.map((d, dayIndex) => {
+                const dateObj = parseLocalDate(d) || new Date();
+                const dayClosures = closedDays.filter(cd => cd.date === d);
+                const isAllClosed = dayClosures.some(cd => !cd.startTime || !cd.endTime);
+                const isPartiallyClosed = dayClosures.length > 0 && !isAllClosed;
+                const { open, close } = getOperatingHoursForDate(d, operatingHours);
+
+                const dayLabel = `${String(d || "").split('-')[1]}/${String(d || "").split('-')[2]} (${WEEKDAY_LABELS[dateObj.getDay()]})`;
+                const isHol = isHoliday(d);
+                const dayColor = dateObj.getDay() === 0 || isHol ? 'text-red-600' : dateObj.getDay() === 6 ? 'text-blue-600' : 'text-gray-900';
+
+                return (
+                  <React.Fragment key={d}>
+                    {RESOURCES.map((res, rIndex) => {
+                      const isLastResource = rIndex === RESOURCES.length - 1;
+                      return (
+                        <tr key={`${d}-${res.id}`} className={`h-7 sm:h-8 ${isLastResource && dayIndex < displayDays.length - 1 ? 'border-b-[3px] border-black' : 'border-b border-gray-300'}`}>
+                          {rIndex === 0 && (
+                            <td rowSpan={RESOURCES.length} className={`border-r-[3px] border-black p-1 text-center font-bold bg-white ${dayColor} text-sm whitespace-nowrap`}>
+                              {dayLabel}
+                              {isHol && <span className="text-[10px] text-red-500 ml-1">祝</span>}
+                              {isAllClosed && <div className="text-[10px] text-red-500 mt-2 font-black">【休館】</div>}
+                              {isPartiallyClosed && <div className="text-[8px] text-orange-500 mt-2 font-black">一部制限あり</div>}
+                            </td>
+                          )}
+                          <td className="border-r-[3px] border-black p-1 font-bold bg-white text-gray-800 whitespace-nowrap text-center text-[10px] print:text-[8px]">
+                            {res.id === '多目的室' ? '多目的室' : `コート${res.id} `}
+                            {res.id !== '多目的室' && <span className="text-[8px] text-gray-400 print:text-[6px]">({['A', 'B', 'C'].includes(res.id) ? '用具' : '入口'})</span>}
+                          </td>
+
+                          {(() => {
+                            const cells = [];
+                            let cIndex = 0;
+                            while (cIndex < TIME_SLOTS.length) {
+                              const start = TIME_SLOTS[cIndex];
+                              const end = END_TIMES[cIndex];
+                              const isLastSlot = cIndex === TIME_SLOTS.length - 1;
+                              const isOutside = start < open || end > close;
+
+                              const isClosedSlot = dayClosures.some(cd => {
+                                if (!cd.startTime || !cd.endTime) return true;
+                                return isTimeOverlapping(start, end, cd.startTime, cd.endTime);
+                              });
+
+                              const matchingRes = reservations.find(r => {
+                                if (r.date !== d || r.status === 'cancelled') return false;
+                                if (!isTimeOverlapping(start, end, r.startTime, r.endTime)) return false;
+                                const hasCourt = Array.isArray(r.courts) ? r.courts.includes(res.id) : String(r.courts || "").includes(res.id);
+                                if (res.type === '体育館' && String(r.place || "").includes('体育館') && hasCourt) return true;
+                                if (res.type === '多目的室' && String(r.place || "").includes('多目的室')) return true;
+                                return false;
+                              });
+
+                              if (isOutside) {
+                                cells.push(<td key={start} className={`border-gray-300 ${!isLastSlot ? 'border-r' : ''} bg-slate-200`}></td>);
+                                cIndex++;
+                              } else if (isClosedSlot) {
+                                cells.push(<td key={start} className={`border-gray-300 ${!isLastSlot ? 'border-r' : ''} bg-[repeating-linear-gradient(45deg,rgba(0,0,0,0.05),rgba(0,0,0,0.05)_4px,rgba(255,0,0,0.2)_4px,rgba(255,0,0,0.2)_8px)]`}></td>);
+                                cIndex++;
+                              } else if (matchingRes) {
+                                let span = 1;
+                                let nextIndex = cIndex + 1;
+                                while (nextIndex < TIME_SLOTS.length) {
+                                  const nextStart = TIME_SLOTS[nextIndex];
+                                  const nextEnd = END_TIMES[nextIndex];
+                                  const nextOutside = nextStart < open || nextEnd > close;
+                                  const nextClosed = dayClosures.some(cd => !cd.startTime || !cd.endTime || isTimeOverlapping(nextStart, nextEnd, cd.startTime, cd.endTime));
+                                  if (!nextOutside && !nextClosed && isTimeOverlapping(nextStart, nextEnd, matchingRes.startTime, matchingRes.endTime)) {
+                                    span++;
+                                    nextIndex++;
+                                  } else {
+                                    break;
+                                  }
+                                }
+
+                                const bgColor = matchingRes.userType === 'mcc' ? 'bg-purple-200' : matchingRes.userType === 'employee' ? 'bg-blue-200' : matchingRes.userType === 'soumu' ? 'bg-gray-300' : 'bg-green-200';
+                                const isLastSpanSlot = (cIndex + span - 1) === TIME_SLOTS.length - 1;
+
+                                cells.push(
+                                  <td key={start} colSpan={span} className={`p-0 relative border-gray-300 ${!isLastSpanSlot ? 'border-r' : ''}`}>
+                                    <div className={`absolute inset-0 flex ${bgColor}`}>
+                                      {Array.from({ length: span }).map((_, i) => (
+                                        <div key={i} className={`flex-1 ${i < span - 1 ? 'border-r border-gray-300/50' : ''}`}></div>
+                                      ))}
+                                    </div>
+                                    <div className="absolute inset-0 border-[2px] border-black pointer-events-none z-10"></div>
+                                    <div className="absolute inset-0 flex items-center justify-center p-0.5 overflow-hidden z-20">
+                                      <span className="font-bold text-black leading-tight text-center break-words text-[9px] sm:text-[10px] bg-white/60 px-1 rounded shadow-sm">
+                                        {matchingRes.name}
+                                      </span>
+                                    </div>
+                                  </td>
+                                );
+                                cIndex += span;
+                              } else {
+                                cells.push(<td key={start} className={`border-gray-300 ${!isLastSlot ? 'border-r' : ''}`}></td>);
+                                cIndex++;
+                              }
+                            }
+                            return cells;
+                          })()}
+                        </tr>
+                      );
+                    })}
+                  </React.Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="mt-6 flex justify-between items-end text-[12px] font-bold text-gray-600">
+          <div className="flex flex-wrap gap-6">
+            <span className="flex items-center"><span className="w-4 h-4 bg-purple-200 border-2 border-black inline-block mr-2"></span>会社の部活</span>
+            <span className="flex items-center"><span className="w-4 h-4 bg-blue-200 border-2 border-black inline-block mr-2"></span>従業員</span>
+            <span className="flex items-center"><span className="w-4 h-4 bg-green-200 border-2 border-black inline-block mr-2"></span>一般・団体</span>
+            <span className="flex items-center"><span className="w-4 h-4 bg-gray-300 border-2 border-black inline-block mr-2"></span>総務</span>
+          </div>
+          <div>出力日時: {new Date().toLocaleString()}</div>
+        </div>
+      </div>
     </div>
   );
 }
 
-function RulesView() {
+// --- 規約画面（開館時間・ペナルティ日数に連動） ---
+function RulesView({ operatingHours, penaltySettings }) {
   return (
     <div className="max-w-4xl mx-auto bg-white p-10 sm:p-16 rounded-[3.5rem] border shadow-2xl animate-in fade-in zoom-in-95 duration-500">
       <h2 className="text-3xl font-bold mb-12 border-b-8 border-blue-500 pb-6 text-blue-900 flex justify-between items-center tracking-tight">
@@ -1820,8 +2675,8 @@ function RulesView() {
             <h3 className="flex items-center text-blue-800 text-2xl mb-8 border-l-[10px] border-blue-700 pl-6 tracking-tight font-black">① 利用時間・休館</h3>
             <div className="bg-gray-50 p-8 rounded-[3rem] space-y-8 shadow-inner border-2 border-white leading-relaxed">
               <div className="space-y-4">
-                <div className="flex justify-between items-center text-xl"><span>平日</span><span className="bg-gray-900 text-white px-5 py-1.5 rounded-2xl shadow-xl font-mono">8:30 - 21:00</span></div>
-                <div className="flex justify-between items-center text-xl"><span>土日・祝日</span><span className="bg-gray-900 text-white px-5 py-1.5 rounded-2xl shadow-xl font-mono">8:30 - 21:00</span></div>
+                <div className="flex justify-between items-center text-xl"><span>平日</span><span className="bg-gray-900 text-white px-5 py-1.5 rounded-2xl shadow-xl font-mono">08:30 - 21:00</span></div>
+                <div className="flex justify-between items-center text-xl"><span>土日・祝日</span><span className="bg-gray-900 text-white px-5 py-1.5 rounded-2xl shadow-xl font-mono">{operatingHours.holidayStartTime} - {operatingHours.holidayEndTime}</span></div>
               </div>
               <div className="pt-8 border-t-2 border-gray-100 space-y-4">
                 <p className="text-base text-blue-600 font-black tracking-tighter leading-none">日曜日もご予約・ご利用いただけます。</p>
@@ -1879,13 +2734,13 @@ function RulesView() {
               <div className="bg-white p-4 rounded-2xl border border-red-100 text-xs font-bold text-gray-700 space-y-2">
                 <div className="text-red-600 font-black mb-1 border-b border-red-100 pb-1">■ ペナルティ対象</div>
                 <p>・当日キャンセル・無断キャンセル</p>
-                <p className="text-[10px] text-gray-500 leading-relaxed mt-1">※前日までのキャンセルは対象外です。<br />※予約後1時間以内の取り消しであればペナルティは課されません。</p>
+                <p className="text-[10px] text-gray-500 leading-relaxed mt-1">※前日までのキャンセルは対象外です（利用枠も戻ります）。<br />※予約後1時間以内の取り消しであればペナルティは課されません。</p>
               </div>
               <div className="bg-white p-4 rounded-2xl border border-red-100 text-xs font-bold text-gray-700 space-y-2">
                 <div className="text-red-600 font-black mb-1 border-b border-red-100 pb-1">■ ペナルティ内容</div>
                 <div className="grid grid-cols-2 gap-2 text-center mt-2">
                   <div className="bg-gray-100 p-3 rounded-xl border border-gray-200"><p className="text-[10px] text-gray-500 mb-1">初回</p><p className="text-base font-black text-gray-800">注意</p></div>
-                  <div className="bg-red-100 p-3 rounded-xl border border-red-200"><p className="text-[10px] text-red-600 mb-1">2回目以降</p><p className="text-base font-black text-red-800">1カ月の予約停止</p></div>
+                  <div className="bg-red-100 p-3 rounded-xl border border-red-200"><p className="text-[10px] text-red-600 mb-1">2回目以降</p><p className="text-base font-black text-red-800">{penaltySettings?.secondPenaltyDays || 30}日間の予約停止</p></div>
                 </div>
               </div>
               <p className="text-[10px] font-black text-red-700"><AlertTriangle className="inline w-3 h-3 mr-1" />災害・大雪などの場合は免除されます。管理者に申告してください。</p>
