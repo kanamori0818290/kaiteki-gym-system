@@ -171,6 +171,39 @@ const getOperatingHoursForDate = (dateStr, operatingHours) => {
   return { open: weekdayStart, close: weekdayEnd, isHolidayType: false };
 };
 
+// 現在時刻を定期更新するフック（毎月1日 昼12:00の自動開放をリアルタイム反映）
+const useNow = (intervalMs = 30000) => {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(new Date()), intervalMs);
+    return () => clearInterval(timer);
+  }, [intervalMs]);
+  return now;
+};
+
+// 団体区分ごとの予約可能上限日を取得するヘルパー（毎月1日 昼12:00開放ルール対応）
+const getMaxReservableDateInfo = (groupType, now = new Date()) => {
+  const baseMonthDate = new Date(now.getFullYear(), now.getMonth(), 1);
+  if (now.getDate() === 1 && now.getHours() < 12) {
+    baseMonthDate.setMonth(baseMonthDate.getMonth() - 1);
+  }
+  const getEndOfMonth = (base, addMonths) => new Date(base.getFullYear(), base.getMonth() + addMonths + 1, 0, 23, 59, 59);
+
+  if (groupType === 'mcc') {
+    const maxDate = getEndOfMonth(baseMonthDate, 11);
+    return { maxDate, maxDateStr: formatDateStr(maxDate), shortLabel: '1年分保有' };
+  }
+  if (groupType === 'employee') {
+    const maxDate = getEndOfMonth(baseMonthDate, 5);
+    return { maxDate, maxDateStr: formatDateStr(maxDate), shortLabel: '6ヶ月分保有' };
+  }
+  if (groupType === 'external') {
+    const maxDate = getEndOfMonth(baseMonthDate, 2);
+    return { maxDate, maxDateStr: formatDateStr(maxDate), shortLabel: '3ヶ月分保有' };
+  }
+  return { maxDate: null, maxDateStr: '', shortLabel: '制限なし' };
+};
+
 // --- ペナルティ・月間枠消費の統一ロジック ---
 const isPenaltyTarget = (res) => {
   if (!res || !res.createdAt || !res.date) return false;
@@ -1003,12 +1036,19 @@ function CalendarView({ reservations, closedDays, operatingHours, isAdmin, logge
   const blanks = Array.from({ length: firstDay }, (_, i) => i);
   const days = Array.from({ length: daysInMonth }, (_, i) => i + 1);
   
-  const todayStr = formatDateStr(new Date());
+  const now = useNow(30000);
+  const todayStr = formatDateStr(now);
+  const maxReservableInfo = useMemo(
+    () => getMaxReservableDateInfo(loggedInGroup?.type, now),
+    [loggedInGroup?.type, now]
+  );
   const isPastSelectedDate = selectedDateStr < todayStr;
+  const isBeyondReservablePeriod = !isAdmin && Boolean(maxReservableInfo.maxDateStr) && selectedDateStr > maxReservableInfo.maxDateStr;
   const selectedDayReservations = reservations.filter(res => res.date === selectedDateStr && res.status !== 'cancelled');
   const selectedDayClosedInfos = closedDays.filter(cd => cd.date === selectedDateStr);
   const isAllClosedSelected = selectedDayClosedInfos.some(cd => !cd.startTime || !cd.endTime);
   const isPartiallyClosedSelected = selectedDayClosedInfos.length > 0 && !isAllClosedSelected;
+  const isReserveDisabled = isAllClosedSelected || (!isAdmin && isPastSelectedDate) || isBeyondReservablePeriod;
   const todaysReservations = useMemo(() => { return reservations.filter(r => r.date === todayStr && r.status !== 'cancelled'); }, [reservations, todayStr]);
   const { open: selectedOpen, close: selectedClose } = getOperatingHoursForDate(selectedDateStr, operatingHours);
 
@@ -1063,6 +1103,7 @@ function CalendarView({ reservations, closedDays, operatingHours, isAdmin, logge
               const dayClosedInfos = closedDays.filter(cd => cd.date === dStr);
               const isAllClosed = dayClosedInfos.some(cd => !cd.startTime || !cd.endTime);
               const isPartiallyClosed = dayClosedInfos.length > 0 && !isAllClosed;
+              const isOutOfPeriodDay = !isAdmin && Boolean(maxReservableInfo.maxDateStr) && dStr > maxReservableInfo.maxDateStr;
               const hasApp = dayRes.length > 0;
               const isToday = todayStr === dStr;
               const isHol = isHoliday(dStr);
@@ -1072,14 +1113,15 @@ function CalendarView({ reservations, closedDays, operatingHours, isAdmin, logge
               let dateColor = 'text-gray-700';
               if (isAllClosed || isPartiallyClosed) dateColor = 'text-red-500';
               else if (dStr === selectedDateStr) dateColor = 'text-blue-900';
+              else if (isOutOfPeriodDay) dateColor = 'text-gray-400';
               else if (isToday) dateColor = 'text-orange-600';
               else if (dayOfWeek === 0 || isHol) dateColor = 'text-red-500';
               else if (dayOfWeek === 6) dateColor = 'text-blue-500';
 
               return (
-                <button key={d} onClick={() => setSelectedDateStr(dStr)} className={`min-h-[4.5rem] border-2 rounded-xl flex flex-col items-center justify-between p-2 transition-all ${dStr === selectedDateStr ? 'border-blue-600 bg-blue-50 shadow ring-2 ring-blue-100' : 'border-gray-50 hover:border-blue-200 hover:bg-blue-50/50'} ${isToday ? 'bg-orange-50/50' : ''} ${isAllClosed ? 'bg-red-50/30 border-red-100' : ''} ${isPartiallyClosed ? 'bg-orange-50/20 border-orange-100' : ''} ${isHol && !isAllClosed && !isPartiallyClosed && dStr !== selectedDateStr ? 'bg-red-50/10' : ''}`}>
+                <button key={d} onClick={() => setSelectedDateStr(dStr)} className={`min-h-[4.5rem] border-2 rounded-xl flex flex-col items-center justify-between p-2 transition-all ${dStr === selectedDateStr ? 'border-blue-600 bg-blue-50 shadow ring-2 ring-blue-100' : 'border-gray-50 hover:border-blue-200 hover:bg-blue-50/50'} ${isToday ? 'bg-orange-50/50' : ''} ${isAllClosed ? 'bg-red-50/30 border-red-100' : ''} ${isPartiallyClosed ? 'bg-orange-50/20 border-orange-100' : ''} ${isOutOfPeriodDay && dStr !== selectedDateStr && !isAllClosed && !isPartiallyClosed ? 'bg-gray-100/70 border-gray-100' : ''} ${isHol && !isAllClosed && !isPartiallyClosed && !isOutOfPeriodDay && dStr !== selectedDateStr ? 'bg-red-50/10' : ''}`}>
                   <div className="flex flex-col items-center"><span className={`text-base font-bold ${dateColor}`}>{d}</span>{isHol && <span className="text-[8px] font-black text-red-500 mt-0.5">祝</span>}</div>
-                  <div className="flex flex-col items-center space-y-0.5">{isAllClosed && <span className="text-[8px] font-black text-red-500 tracking-tighter">休館</span>}{isPartiallyClosed && <span className="text-[8px] font-black text-orange-500 tracking-tighter">一部制限</span>}<div className="flex space-x-1 mb-1">{hasApp && <div className="w-2.5 h-2.5 rounded-full bg-blue-500 shadow-sm border border-white" />}</div></div>
+                  <div className="flex flex-col items-center space-y-0.5">{isAllClosed && <span className="text-[8px] font-black text-red-500 tracking-tighter">休館</span>}{isPartiallyClosed && <span className="text-[8px] font-black text-orange-500 tracking-tighter">一部制限</span>}{!isAllClosed && !isPartiallyClosed && isOutOfPeriodDay && <span className="text-[8px] font-bold text-gray-400 tracking-tighter">未開放</span>}<div className="flex space-x-1 mb-1">{hasApp && <div className="w-2.5 h-2.5 rounded-full bg-blue-500 shadow-sm border border-white" />}</div></div>
                 </button>
               );
             })}
@@ -1104,23 +1146,52 @@ function CalendarView({ reservations, closedDays, operatingHours, isAdmin, logge
             {selectedDayReservations.length > 0 ? (
               <div className="space-y-4">
                 {selectedDayReservations.sort((a,b)=>String(a.startTime || "").localeCompare(String(b.startTime || ""))).map(res => {
-                   const isOwnReservation = isAdmin || res.groupId === loggedInGroup?.id;
+                   const isMyReservation = Boolean(loggedInGroup?.id && res.groupId === loggedInGroup.id);
+                   const isOwnReservation = isAdmin || isMyReservation;
                    const canModify = isOwnReservation && (isAdmin || !isPastSelectedDate);
                    return (
                     <div key={res.id} className={`border-l-8 p-4 rounded-xl shadow transition-all relative group ${canModify ? 'border-orange-500 bg-orange-50/30 hover:scale-[1.02] cursor-pointer' : isOwnReservation ? 'border-orange-300 bg-orange-50/10' : 'border-blue-500 bg-white'}`} onClick={() => canModify && onEditClick(res)}>
                       {canModify && <div className="absolute top-3 right-3 opacity-0 group-hover:opacity-100 transition-opacity flex gap-2"><button onClick={(e) => { e.stopPropagation(); onDeleteClick(res); }} className="bg-red-50 text-red-600 px-3 py-1.5 rounded-lg text-xs font-bold hover:bg-red-100 flex items-center shadow-sm transition-colors border border-red-200"><Trash2 className="w-3 h-3 mr-1" /> 取消</button></div>}
                       <div className="text-base font-bold text-gray-900 mb-1 tracking-tight pr-28">{res.startTime || '--:--'} - {res.endTime || '--:--'}</div>
                       <div className="text-xs font-bold text-blue-700 my-1 bg-blue-50 px-2 py-0.5 rounded inline-block border border-blue-100">{res.place} {res.courts ? `(${Array.isArray(res.courts) ? res.courts.join(', ') : res.courts})` : ''}</div>
-                      <div className="text-[10px] font-bold text-gray-500 border-t pt-2 mt-2 truncate flex items-center gap-2"><span>団体: <span className="text-gray-700">{res.name}</span></span>{isOwnReservation && <span className="bg-orange-500 text-white text-[8px] px-1.5 py-0.5 rounded-sm">{canModify ? 'あなたの予約（クリックで変更）' : 'あなたの予約（終了）'}</span>}</div>
+                      <div className="text-[10px] font-bold text-gray-500 border-t pt-2 mt-2 truncate flex items-center gap-2">
+                        {isAdmin ? (
+                          <>
+                            <span>団体: <span className="text-gray-700">{res.name}</span></span>
+                            <span className="bg-orange-500 text-white text-[8px] px-1.5 py-0.5 rounded-sm">管理者編集（クリックで変更）</span>
+                          </>
+                        ) : isMyReservation ? (
+                          <>
+                            <span>団体: <span className="text-gray-700">{loggedInGroup?.name || res.name}</span></span>
+                            <span className="bg-orange-500 text-white text-[8px] px-1.5 py-0.5 rounded-sm">{canModify ? 'あなたの予約（クリックで変更）' : 'あなたの予約（終了）'}</span>
+                          </>
+                        ) : (
+                          <span className="text-gray-400 flex items-center gap-1"><Lock className="w-3 h-3" /> 予約済み（非公開）</span>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
               </div>
             ) : !isAllClosedSelected && <div className="flex flex-col items-center justify-center h-full text-gray-400 space-y-4 py-10 opacity-50 grayscale"><CheckSquare className="w-12 h-12" /><p className="text-sm font-bold">予約はありません</p></div>}
           </div>
-          <div className="p-5 border-t bg-white">
-            <button disabled={isAllClosedSelected || (!isAdmin && isPastSelectedDate)} onClick={() => onReserveClick(selectedDateStr)} className={`w-full py-3.5 rounded-xl font-bold text-base transition-all active:scale-95 flex items-center justify-center shadow-lg ${(isAllClosedSelected || (!isAdmin && isPastSelectedDate)) ? 'bg-gray-200 text-gray-400 cursor-not-allowed shadow-none' : 'bg-blue-600 text-white hover:bg-blue-700'}`}>
-              <Plus className="w-5 h-5 mr-2" /> {isAllClosedSelected ? '予約不可（終日休館日）' : (!isAdmin && isPastSelectedDate) ? '過去の日付は予約不可' : 'この日で予約'}
+          <div className="p-5 border-t bg-white space-y-2">
+            {isBeyondReservablePeriod && (
+              <p className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 text-center leading-relaxed">
+                ※現在の区分（{maxReservableInfo.shortLabel}）では <span className="underline">{maxReservableInfo.maxDateStr.replace(/-/g, '/')}</span> まで予約可能です<br/>
+                （毎月1日 昼12:00に翌月分が開放されます）
+              </p>
+            )}
+            <button disabled={isReserveDisabled} onClick={() => onReserveClick(selectedDateStr)} className={`w-full py-3.5 rounded-xl font-bold text-base transition-all active:scale-95 flex items-center justify-center shadow-lg ${isReserveDisabled ? 'bg-gray-200 text-gray-400 cursor-not-allowed shadow-none' : 'bg-blue-600 text-white hover:bg-blue-700'}`}>
+              {isAllClosedSelected ? (
+                <><Ban className="w-4 h-4 mr-2" /> 予約不可（終日休館日）</>
+              ) : (!isAdmin && isPastSelectedDate) ? (
+                <><Ban className="w-4 h-4 mr-2" /> 過去の日付は予約不可</>
+              ) : isBeyondReservablePeriod ? (
+                <><Lock className="w-4 h-4 mr-2" /> 予約可能期間外（未開放）</>
+              ) : (
+                <><Plus className="w-5 h-5 mr-2" /> この日で予約</>
+              )}
             </button>
           </div>
         </div>
@@ -1147,7 +1218,14 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
   const [recurringEndDate, setRecurringEndDate] = useState('');
   const [showConfirmModal, setShowConfirmModal] = useState(false);
 
-  const todayStr = formatDateStr(new Date());
+  const now = useNow(30000);
+  const todayStr = formatDateStr(now);
+  const maxReservableInfo = useMemo(
+    () => getMaxReservableDateInfo(userType, now),
+    [userType, now]
+  );
+  const isSelectedDateOutOfPeriod = !isAdmin && Boolean(maxReservableInfo.maxDateStr) && Boolean(selectedDate) && selectedDate > maxReservableInfo.maxDateStr;
+  const isRecurringEndOutOfPeriod = !isAdmin && isRecurring && Boolean(maxReservableInfo.maxDateStr) && Boolean(recurringEndDate) && recurringEndDate > maxReservableInfo.maxDateStr;
 
   const maxRecurringCount = useMemo(() => {
     if (userType === 'mcc' || userType === 'soumu') return 53;
@@ -1374,14 +1452,16 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
                     <RefreshCw className={`w-3 h-3 ${isRecurring ? 'animate-spin-slow' : ''}`} />定期予約{isRecurring ? 'ON' : 'OFF'}
                   </button>
                 </div>
-                <input type="date" required min={isAdmin ? undefined : todayStr} value={selectedDate} onChange={(e)=>setSelectedDate(e.target.value)} className={`border-2 p-4 rounded-2xl w-full font-bold text-lg outline-none transition-all ${isSelectedDateAllClosed ? 'border-red-500 bg-red-50 text-red-900' : 'border-gray-100 text-blue-900 focus:border-blue-500'}`} />
+                <input type="date" required min={isAdmin ? undefined : todayStr} max={(!isAdmin && maxReservableInfo.maxDateStr) ? maxReservableInfo.maxDateStr : undefined} value={selectedDate} onChange={(e)=>setSelectedDate(e.target.value)} className={`border-2 p-4 rounded-2xl w-full font-bold text-lg outline-none transition-all ${(isSelectedDateAllClosed || isSelectedDateOutOfPeriod) ? 'border-red-500 bg-red-50 text-red-900' : 'border-gray-100 text-blue-900 focus:border-blue-500'}`} />
                 {isSelectedDateAllClosed && <p className="text-red-500 text-xs font-black flex items-center gap-1 mt-1 px-1"><Ban className="w-3 h-3" /> 終日休館日のため予約できません</p>}
+                {!isSelectedDateAllClosed && isSelectedDateOutOfPeriod && <p className="text-red-500 text-xs font-black flex items-center gap-1 mt-1 px-1"><Lock className="w-3 h-3" /> 予約可能期間外です（{maxReservableInfo.maxDateStr.replace(/-/g, '/')}まで予約可）</p>}
               </div>
               {isRecurring && (
                 <div className="space-y-2 animate-in slide-in-from-top-2">
                   <label className="text-[10px] font-bold text-indigo-500 uppercase tracking-widest px-1 flex items-center gap-2"><RefreshCw className="w-3 h-3" /> 定期予約の終了日 *</label>
-                  <input type="date" required min={selectedDate || todayStr} value={recurringEndDate} onChange={(e)=>setRecurringEndDate(e.target.value)} className={`border-2 p-4 rounded-2xl w-full font-bold text-lg text-indigo-900 outline-none transition-all ${hasClosedDayInTargets ? 'border-amber-400 bg-amber-50' : 'border-indigo-100 focus:border-indigo-500'}`} />
-                  {userType && <p className="text-[10px] text-indigo-500 font-bold px-1 mt-1">※ 現在の団体区分では最大 {maxRecurringCount} 回分まで一括申請可能です。</p>}
+                  <input type="date" required min={selectedDate || todayStr} max={(!isAdmin && maxReservableInfo.maxDateStr) ? maxReservableInfo.maxDateStr : undefined} value={recurringEndDate} onChange={(e)=>setRecurringEndDate(e.target.value)} className={`border-2 p-4 rounded-2xl w-full font-bold text-lg text-indigo-900 outline-none transition-all ${isRecurringEndOutOfPeriod ? 'border-red-500 bg-red-50 text-red-900' : hasClosedDayInTargets ? 'border-amber-400 bg-amber-50' : 'border-indigo-100 focus:border-indigo-500'}`} />
+                  {userType && <p className="text-[10px] text-indigo-500 font-bold px-1 mt-1">※ 現在の団体区分では最大 {maxRecurringCount} 回分{maxReservableInfo.maxDateStr ? `（${maxReservableInfo.maxDateStr.replace(/-/g, '/')}まで）` : ''}まで一括申請可能です。</p>}
+                  {isRecurringEndOutOfPeriod && <p className="text-red-500 text-xs font-black flex items-center gap-1 mt-1 px-1"><Lock className="w-3 h-3" /> 終了日が予約可能期間（{maxReservableInfo.maxDateStr.replace(/-/g, '/')}まで）を超えています</p>}
                   {hasClosedDayInTargets && <div className="bg-amber-50 border border-amber-200 p-2 rounded-lg mt-2"><p className="text-amber-700 text-[10px] font-black flex items-center gap-1"><AlertTriangle className="w-3 h-3" /> 休館日や制限時間帯が含まれています（自動除外）</p></div>}
                 </div>
               )}
@@ -1393,10 +1473,16 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
                 ※ 表で「時間」と「場所」をマウスでなぞると自動で入力されます。<br/>
                 ※ 平日 08:30〜21:00 ／ 土日・祝日 {operatingHours.holidayStartTime}〜{operatingHours.holidayEndTime}
               </p>
-              {selectedDate && !isSelectedDateAllClosed ? (
+              {selectedDate && !isSelectedDateAllClosed && !isSelectedDateOutOfPeriod ? (
                 <TimeGridSelector selectedDate={selectedDate} reservations={reservations} closedDays={closedDays} operatingHours={operatingHours} currentStartTime={formData.startTime} currentEndTime={formData.endTime} currentFacilities={selectedFacilities} currentCourts={selectedCourts} isAdmin={isAdmin} onSelectionChange={({ startTime, endTime, facilities, courts }) => { setFormData(prev => ({ ...prev, startTime, endTime })); setSelectedFacilities(facilities); setSelectedCourts(courts); }} />
               ) : (
-                <div className="bg-gray-50 border-2 border-gray-100 rounded-2xl p-8 text-center text-gray-400 font-bold">{isSelectedDateAllClosed ? '終日休館日のためタイムラインは表示されません' : '利用日を選択するとタイムラインが表示されます'}</div>
+                <div className="bg-gray-50 border-2 border-gray-100 rounded-2xl p-8 text-center text-gray-400 font-bold">
+                  {isSelectedDateAllClosed
+                    ? '終日休館日のためタイムラインは表示されません'
+                    : isSelectedDateOutOfPeriod
+                      ? `予約可能期間外のため選択できません（${maxReservableInfo.maxDateStr.replace(/-/g, '/')}まで予約可）`
+                      : '利用日を選択するとタイムラインが表示されます'}
+                </div>
               )}
             </div>
             
@@ -1474,8 +1560,8 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
       </div>
 
       <div className="flex flex-col items-center pt-10 space-y-6">
-        <button type="submit" disabled={isSubmitting || (partitionedDates.valid.length === 0)} className="w-full max-w-lg bg-blue-600 text-white py-5 rounded-[2rem] font-bold text-xl hover:bg-blue-700 transition-all shadow-xl active:scale-95 disabled:bg-gray-300 flex items-center justify-center">
-          {(partitionedDates.valid.length === 0) ? '予約可能な日程がありません' : '予約内容を確認する'}
+        <button type="submit" disabled={isSubmitting || (partitionedDates.valid.length === 0) || isSelectedDateOutOfPeriod || isRecurringEndOutOfPeriod} className="w-full max-w-lg bg-blue-600 text-white py-5 rounded-[2rem] font-bold text-xl hover:bg-blue-700 transition-all shadow-xl active:scale-95 disabled:bg-gray-300 disabled:cursor-not-allowed flex items-center justify-center">
+          {(isSelectedDateOutOfPeriod || isRecurringEndOutOfPeriod) ? '予約可能期間外の日程が含まれています' : (partitionedDates.valid.length === 0) ? '予約可能な日程がありません' : '予約内容を確認する'}
         </button>
       </div>
     </form>
