@@ -2812,7 +2812,7 @@ function RulesView({ operatingHours, penaltySettings }) {
         
         <div className="space-y-12">
           <section>
-            <h3 className="flex items-center text-red-800 text-2xl mb-8 border-l-[10px] border-red-700 pl-6 tracking-tight font-black">③ キャンセルポリシー</h3>
+            <h3 className="flex items-center text-red-800 text-2xl mb-8 border-l-[10px] border-red-700 pl-6 tracking-tight font-black">③ キャンセルルール</h3>
             <div className="bg-red-50 p-8 rounded-[3rem] space-y-6 shadow-inner border-2 border-white">
               <p className="text-sm font-bold text-red-900">
                 より多くの方にご利用いただくため、キャンセルには自動ペナルティ（予約停止）が適用されます。
