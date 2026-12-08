@@ -194,12 +194,12 @@ const getMaxReservableDateInfo = (groupType, now = new Date()) => {
     return { maxDate, maxDateStr: formatDateStr(maxDate), shortLabel: '1年分保有' };
   }
   if (groupType === 'employee') {
-    const maxDate = getEndOfMonth(baseMonthDate, 5);
-    return { maxDate, maxDateStr: formatDateStr(maxDate), shortLabel: '6ヶ月分保有' };
-  }
-  if (groupType === 'external') {
     const maxDate = getEndOfMonth(baseMonthDate, 2);
     return { maxDate, maxDateStr: formatDateStr(maxDate), shortLabel: '3ヶ月分保有' };
+  }
+  if (groupType === 'external') {
+    const maxDate = getEndOfMonth(baseMonthDate, 1);
+    return { maxDate, maxDateStr: formatDateStr(maxDate), shortLabel: '2ヶ月分保有' };
   }
   return { maxDate: null, maxDateStr: '', shortLabel: '制限なし' };
 };
@@ -534,8 +534,8 @@ function EditReservationModal({ reservation, groups, allReservations, closedDays
     
     if (targetDateObj) {
       if (groupData.type === 'mcc' && targetDateObj > getEndOfMonth(baseMonthDate, 11)) { overrideMsgs.push(`・会社の部活の予約可能期間（1年分保有）を超えています。`); requiresAdminOverride = true; }
-      else if (groupData.type === 'employee' && targetDateObj > getEndOfMonth(baseMonthDate, 5)) { overrideMsgs.push(`・従業員の予約可能期間（6ヶ月分保有）を超えています。`); requiresAdminOverride = true; }
-      else if (groupData.type === 'external' && targetDateObj > getEndOfMonth(baseMonthDate, 2)) { overrideMsgs.push(`・一般・団体の予約可能期間（3ヶ月分保有）を超えています。`); requiresAdminOverride = true; }
+      else if (groupData.type === 'employee' && targetDateObj > getEndOfMonth(baseMonthDate, 2)) { overrideMsgs.push(`・従業員の予約可能期間（3ヶ月分保有）を超えています。`); requiresAdminOverride = true; }
+      else if (groupData.type === 'external' && targetDateObj > getEndOfMonth(baseMonthDate, 1)) { overrideMsgs.push(`・一般・団体の予約可能期間（2ヶ月分保有）を超えています。`); requiresAdminOverride = true; }
     }
 
     // 月間利用枠チェック（統一ロジック）
@@ -1229,8 +1229,8 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
 
   const maxRecurringCount = useMemo(() => {
     if (userType === 'mcc' || userType === 'soumu') return 53;
-    if (userType === 'employee') return 27;
-    return 15; 
+    if (userType === 'employee') return 15;
+    return 10; 
   }, [userType]);
 
   const targetDates = useMemo(() => {
@@ -1338,13 +1338,13 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
     if (now.getDate() === 1 && now.getHours() < 12) baseMonthDate.setMonth(baseMonthDate.getMonth() - 1);
     const getEndOfMonth = (base, addMonths) => new Date(base.getFullYear(), base.getMonth() + addMonths + 1, 0, 23, 59, 59);
     
-    // 保有期間ルール（部活：1年=11ヶ月先、社内：6ヶ月=5ヶ月先、社外：3ヶ月=2ヶ月先）
+    // 保有期間ルール（部活：1年=11ヶ月先、社内：3ヶ月=2ヶ月先、社外：2ヶ月=1ヶ月先）
     for (const d of partitionedDates.valid) {
       const targetDateObj = parseLocalDate(d);
       if (!targetDateObj) continue;
       if (userType === 'mcc' && targetDateObj > getEndOfMonth(baseMonthDate, 11)) { adminOverrideMessages.push(`・会社の部活の予約可能期間（1年分保有）を超えています。`); requiresAdminOverride = true; break; }
-      if (userType === 'employee' && targetDateObj > getEndOfMonth(baseMonthDate, 5)) { adminOverrideMessages.push(`・従業員の予約可能期間（6ヶ月分保有）を超えています。`); requiresAdminOverride = true; break; }
-      if (userType === 'external' && targetDateObj > getEndOfMonth(baseMonthDate, 2)) { adminOverrideMessages.push(`・一般・団体の予約可能期間（3ヶ月分保有）を超えています。`); requiresAdminOverride = true; break; }
+      if (userType === 'employee' && targetDateObj > getEndOfMonth(baseMonthDate, 2)) { adminOverrideMessages.push(`・従業員の予約可能期間（3ヶ月分保有）を超えています。`); requiresAdminOverride = true; break; }
+      if (userType === 'external' && targetDateObj > getEndOfMonth(baseMonthDate, 1)) { adminOverrideMessages.push(`・一般・団体の予約可能期間（2ヶ月分保有）を超えています。`); requiresAdminOverride = true; break; }
     }
 
     // 月間利用枠チェック（統一ロジック isQuotaConsuming を使用）
@@ -2791,18 +2791,18 @@ function RulesView({ operatingHours, penaltySettings }) {
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span className="bg-blue-100 text-blue-700 text-xs px-2 py-1 rounded font-black whitespace-nowrap">従業員</span>
-                      <span className="text-sm font-bold text-gray-800">6ヶ月分保有（当月〜5ヶ月先まで）</span>
+                      <span className="text-sm font-bold text-gray-800">3ヶ月分保有（当月〜2ヶ月先まで）</span>
                     </div>
-                    <span className="text-xs text-gray-500 font-bold bg-gray-50 px-2 py-1 rounded border border-gray-100">例: 10/1 → 翌年3月分開放</span>
+                    <span className="text-xs text-gray-500 font-bold bg-gray-50 px-2 py-1 rounded border border-gray-100">例: 10/1 → 12月分開放</span>
                   </div>
                 </div>
                 <div className="bg-white p-4 rounded-2xl border-2 border-green-100 shadow-sm">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span className="bg-green-100 text-green-700 text-xs px-2 py-1 rounded font-black whitespace-nowrap">一般・団体</span>
-                      <span className="text-sm font-bold text-gray-800">3ヶ月分保有（当月〜2ヶ月先まで）</span>
+                      <span className="text-sm font-bold text-gray-800">2ヶ月分保有（当月〜1ヶ月先まで）</span>
                     </div>
-                    <span className="text-xs text-gray-500 font-bold bg-gray-50 px-2 py-1 rounded border border-gray-100">例: 10/1 → 12月分開放</span>
+                    <span className="text-xs text-gray-500 font-bold bg-gray-50 px-2 py-1 rounded border border-gray-100">例: 10/1 → 11月分開放</span>
                   </div>
                 </div>
               </div>
