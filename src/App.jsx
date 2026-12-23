@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken, signInWithEmailAndPassword, signOut } from 'firebase/auth';
 import { getFirestore, collection, addDoc, onSnapshot, deleteDoc, doc, updateDoc, writeBatch, setDoc } from 'firebase/firestore';
@@ -63,12 +63,12 @@ const equipmentForAll = [
 ];
 
 const TIME_SLOTS = [
-  "08:30", "09:00", "09:30", "10:00", "10:30", "11:00", "11:30", "12:00", 
+  "08:00", "08:30", "09:00", "09:30", "10:00", "10:30", "11:00", "11:30", "12:00", 
   "12:30", "13:00", "13:30", "14:00", "14:30", "15:00", "15:30", "16:00", 
   "16:30", "17:00", "17:30", "18:00", "18:30", "19:00", "19:30", "20:00", "20:30"
 ];
 const END_TIMES = [
-  "09:00", "09:30", "10:00", "10:30", "11:00", "11:30", "12:00", "12:30",
+  "08:30", "09:00", "09:30", "10:00", "10:30", "11:00", "11:30", "12:00", "12:30",
   "13:00", "13:30", "14:00", "14:30", "15:00", "15:30", "16:00", "16:30",
   "17:00", "17:30", "18:00", "18:30", "19:00", "19:30", "20:00", "20:30", "21:00"
 ];
@@ -132,7 +132,25 @@ const generateHolidaysForYear = (year) => {
   const marineDay = getNthMonday(year, 7, 3); add(marineDay.getMonth() + 1, marineDay.getDate());
   const keiroDay = getNthMonday(year, 9, 3); add(keiroDay.getMonth() + 1, keiroDay.getDate());
   const sportsDay = getNthMonday(year, 10, 2); add(sportsDay.getMonth() + 1, sportsDay.getDate());
-  return hols.sort();
+  // 振替休日（祝日が日曜の場合、次の平日の祝日でない日）と国民の休日（祝日に挟まれた平日）
+  const base = new Set(hols);
+  const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  Array.from(base).forEach(h => {
+    const [y, m, d] = h.split('-').map(Number);
+    const dt = new Date(y, m - 1, d);
+    if (dt.getDay() === 0) {
+      const sub = new Date(y, m - 1, d + 1);
+      while (base.has(fmt(sub)) || hols.includes(fmt(sub))) sub.setDate(sub.getDate() + 1);
+      hols.push(fmt(sub));
+    }
+  });
+  Array.from(base).forEach(h => {
+    const [y, m, d] = h.split('-').map(Number);
+    const mid = new Date(y, m - 1, d + 1);
+    const next = new Date(y, m - 1, d + 2);
+    if (base.has(fmt(next)) && !hols.includes(fmt(mid)) && mid.getDay() !== 0) hols.push(fmt(mid));
+  });
+  return Array.from(new Set(hols)).sort();
 };
 
 const getHolidaysMemoized = (() => {
@@ -158,17 +176,55 @@ const isWeekendOrHoliday = (dateStr) => {
   return isHoliday(dateStr);
 };
 
+// 入力内容チェック欄に「月間利用枠の残り」を表示するか（機能は実装済み。表示する場合は true にする）
+const SHOW_MONTHLY_QUOTA_IN_CHECK = false;
+
+// 時刻（HH:MM）に分を加算するヘルパー
+const addMinutesToTime = (time, minutes) => {
+  const [h, m] = String(time || '00:00').split(':').map(Number);
+  const total = h * 60 + m + minutes;
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+};
+
+// --- ルール切替スケジュール（利用日に応じて自動で切替） ---
+// 新しいルールを追加する場合は、この配列に effectiveFrom（適用開始日）付きで1行追加するだけで
+// タイムライン・予約チェック・規約画面・印刷表がすべて自動で連動します。
+const RULE_SCHEDULE = [
+  { effectiveFrom: '0000-01-01', open: '08:30', close: '21:00', durationLimit: null },
+  { effectiveFrom: '2027-02-01', open: '08:00', close: '21:00', durationLimit: { weekdayMinutes: 120, holidayMinutes: 240 } },
+];
+// 指定日に適用されるルールを返す
+const getRulesForDate = (dateStr) => {
+  const key = String(dateStr || '');
+  let current = RULE_SCHEDULE[0];
+  RULE_SCHEDULE.forEach(r => { if (key >= r.effectiveFrom) current = r; });
+  return current;
+};
+// 今日より後に控えている次のルール変更（なければ null）
+const getNextRuleChange = (todayStr) => RULE_SCHEDULE.find(r => r.effectiveFrom > String(todayStr || '')) || null;
+const formatRuleDateJa = (dateStr) => {
+  const d = parseLocalDate(dateStr);
+  return d ? `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日` : String(dateStr || '');
+};
+const laterTime = (a, b) => (String(a) > String(b) ? a : b);
+const earlierTime = (a, b) => (String(a) < String(b) ? a : b);
+// 土日・祝日の時間：管理画面の設定値を使い、ルールの開館〜閉館の範囲内に収める
+const getHolidayHoursForRule = (rule, operatingHours) => ({
+  open: laterTime(operatingHours?.holidayStartTime || rule.open, rule.open),
+  close: earlierTime(operatingHours?.holidayEndTime || rule.close, rule.close),
+});
+// 1日あたりの予約上限の案内文（上限なしのルールは空文字）
+const getDurationLimitText = (rule) => rule?.durationLimit
+  ? `平日 ${rule.durationLimit.weekdayMinutes / 60}時間／土日祝・振替休日 ${rule.durationLimit.holidayMinutes / 60}時間`
+  : '';
+
 const getOperatingHoursForDate = (dateStr, operatingHours) => {
-  const weekdayStart = '08:30';
-  const weekdayEnd = '21:00';
+  const rule = getRulesForDate(dateStr);
   if (isWeekendOrHoliday(dateStr)) {
-    return {
-      open: operatingHours?.holidayStartTime || '08:30',
-      close: operatingHours?.holidayEndTime || '21:00',
-      isHolidayType: true
-    };
+    const { open, close } = getHolidayHoursForRule(rule, operatingHours);
+    return { open, close, isHolidayType: true };
   }
-  return { open: weekdayStart, close: weekdayEnd, isHolidayType: false };
+  return { open: rule.open, close: rule.close, isHolidayType: false };
 };
 
 // 現在時刻を定期更新するフック（毎月1日 昼12:00の自動開放をリアルタイム反映）
@@ -202,6 +258,32 @@ const getMaxReservableDateInfo = (groupType, now = new Date()) => {
     return { maxDate, maxDateStr: formatDateStr(maxDate), shortLabel: '2ヶ月分保有' };
   }
   return { maxDate: null, maxDateStr: '', shortLabel: '制限なし' };
+};
+
+// --- 1回あたりの予約時間上限（RULE_SCHEDULE に連動。利用日のルールで判定） ---
+const getDurationLimitInfo = (dateStr) => {
+  if (!dateStr) return null;
+  const rule = getRulesForDate(dateStr);
+  if (!rule.durationLimit) return null;
+  const isHolidayType = isWeekendOrHoliday(dateStr);
+  return {
+    limitMinutes: isHolidayType ? rule.durationLimit.holidayMinutes : rule.durationLimit.weekdayMinutes,
+    label: isHolidayType ? '土日・祝日' : '平日'
+  };
+};
+// 上限超過メッセージを返す（総務区分・上限対象外の日付は null）
+// 1日あたりの上限：同じ団体・同じ利用日の有効な予約時間の合計で判定
+// existingReservations … 全予約、groupId … 対象団体、excludeId … 変更中の予約（合計から除外）
+const getDurationLimitViolation = (dateStr, startTime, endTime, groupType, existingReservations = [], groupId = null, excludeId = null) => {
+  if (groupType === 'soumu') return null;
+  const info = getDurationLimitInfo(dateStr);
+  if (!info) return null;
+  const sameDayMinutes = existingReservations
+    .filter(r => r.groupId === groupId && r.date === dateStr && r.status !== 'cancelled' && r.id !== excludeId)
+    .reduce((sum, r) => sum + calculateDurationMinutes(r.startTime, r.endTime), 0);
+  const total = sameDayMinutes + calculateDurationMinutes(startTime, endTime);
+  if (total <= info.limitMinutes) return null;
+  return `・${dateStr} は${info.label}のため、1日あたりの予約は最大${info.limitMinutes / 60}時間までです（同日の合計 ${(total / 60).toFixed(1)}時間／総務の許可が必要です）。`;
 };
 
 // --- ペナルティ・月間枠消費の統一ロジック ---
@@ -260,7 +342,9 @@ function InputField({ label, value, onChange, placeholder, type = "text" }) {
   );
 }
 
-function TimeGridSelector({ selectedDate, reservations, closedDays = [], operatingHours, currentStartTime, currentEndTime, currentFacilities, currentCourts, isAdmin, onSelectionChange }) {
+function TimeGridSelector({ selectedDate, reservations, closedDays = [], operatingHours, currentStartTime, currentEndTime, currentFacilities, currentCourts, isAdmin, maxSelectableMinutes = null, onSelectionChange }) {
+  // 利用者は上限時間（残り時間）を超える幅をドラッグできない（30分単位）
+  const maxSlots = (!isAdmin && maxSelectableMinutes !== null) ? Math.floor(maxSelectableMinutes / 30) : null;
   const [dragStart, setDragStart] = useState(null);
   const [dragCurrent, setDragCurrent] = useState(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -311,9 +395,86 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], operati
 
   const handleMouseDown = (r, c, status) => {
     if (status) return;
+    if (maxSlots !== null && maxSlots < 1) return alert('この日の予約上限時間に達しているため、これ以上は予約できません。\n※上限を超えて利用したい場合は、総務にご相談ください。');
     setIsDragging(true); setDragStart({ r, c }); setDragCurrent({ r, c });
   };
-  const handleMouseEnter = (r, c) => { if (isDragging) setDragCurrent({ r, c }); };
+  const handleMouseEnter = (r, c) => {
+    if (!isDragging) return;
+    let nextC = c;
+    if (maxSlots !== null && dragStart) {
+      nextC = Math.min(Math.max(c, dragStart.c - (maxSlots - 1)), dragStart.c + (maxSlots - 1));
+    }
+    setDragCurrent({ r, c: nextC });
+  };
+  // --- スマホ対応：長押し（約0.3秒）してからなぞる／タップで30分を選択 ---
+  const gridRef = useRef(null);
+  const latestRef = useRef({});
+  const touchRef = useRef({ timer: null, startX: 0, startY: 0, cell: null, dragging: false, moved: false });
+  latestRef.current = { occupiedMap, maxSlots, handleMouseDown: null, handleMouseEnter: null, handleMouseUp: null, onSelectionChange };
+  useEffect(() => {
+    const el = gridRef.current;
+    if (!el) return;
+    const getCell = (x, y) => {
+      const target = document.elementFromPoint(x, y);
+      const td = target && target.closest ? target.closest('td[data-c]') : null;
+      if (!td || !el.contains(td)) return null;
+      return { r: Number(td.dataset.r), c: Number(td.dataset.c) };
+    };
+    const onTouchStart = (e) => {
+      if (e.touches.length !== 1) return;
+      const t = e.touches[0];
+      const cell = getCell(t.clientX, t.clientY);
+      if (!cell) return;
+      const st = touchRef.current;
+      st.cell = cell; st.startX = t.clientX; st.startY = t.clientY; st.dragging = false; st.moved = false;
+      clearTimeout(st.timer);
+      st.timer = setTimeout(() => {
+        const L = latestRef.current;
+        if (st.moved || L.occupiedMap[`${cell.r}-${cell.c}`]) return;
+        st.dragging = true;
+        if (navigator.vibrate) navigator.vibrate(20);
+        L.handleMouseDown(cell.r, cell.c, false);
+      }, 300);
+    };
+    const onTouchMove = (e) => {
+      const st = touchRef.current;
+      const t = e.touches[0];
+      if (!st.dragging) {
+        if (Math.abs(t.clientX - st.startX) > 8 || Math.abs(t.clientY - st.startY) > 8) { st.moved = true; clearTimeout(st.timer); }
+        return; // 長押し前の指の動きは通常スクロール
+      }
+      e.preventDefault(); // なぞり中は画面スクロールを止める
+      const cell = getCell(t.clientX, t.clientY);
+      if (cell) latestRef.current.handleMouseEnter(cell.r, cell.c);
+    };
+    const onTouchEnd = () => {
+      const st = touchRef.current;
+      clearTimeout(st.timer);
+      const L = latestRef.current;
+      if (st.dragging) {
+        L.handleMouseUp();
+      } else if (!st.moved && st.cell && !L.occupiedMap[`${st.cell.r}-${st.cell.c}`]) {
+        // タップ：その30分枠だけを選択
+        if (L.maxSlots !== null && L.maxSlots < 1) { alert('この日の予約上限時間に達しているため、これ以上は予約できません。\n※上限を超えて利用したい場合は、総務にご相談ください。'); }
+        else {
+          const res = RESOURCES[st.cell.r];
+          L.onSelectionChange({ startTime: TIME_SLOTS[st.cell.c], endTime: END_TIMES[st.cell.c], facilities: [res.type], courts: res.type === '体育館' ? [res.id] : [] });
+        }
+      }
+      st.dragging = false; st.cell = null;
+    };
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchend', onTouchEnd);
+    el.addEventListener('touchcancel', onTouchEnd);
+    return () => {
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+    };
+  }, []);
+
   const handleMouseUp = () => {
     if (isDragging && dragRect && !dragRect.conflict) {
       const facilities = new Set(); const courts = [];
@@ -326,9 +487,12 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], operati
     }
     setIsDragging(false); setDragStart(null); setDragCurrent(null);
   };
+  latestRef.current.handleMouseDown = handleMouseDown;
+  latestRef.current.handleMouseEnter = handleMouseEnter;
+  latestRef.current.handleMouseUp = handleMouseUp;
 
   return (
-    <div className="overflow-x-auto border-2 border-blue-100 rounded-2xl bg-white shadow-inner select-none relative max-w-full pb-2">
+    <div ref={gridRef} className="overflow-x-auto border-2 border-blue-100 rounded-2xl bg-white shadow-inner select-none relative max-w-full pb-2">
       <table className="w-full text-xs min-w-[1000px] border-collapse bg-white">
         <thead>
           <tr>
@@ -358,7 +522,7 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], operati
                   if (isSelected) cellClass += "bg-blue-600 shadow-inner ";
                 }
                 return (
-                  <td key={t} title={status === 'outside' ? '営業時間外' : status === 'closed' ? '休館・制限時間帯' : status === 'occupied' ? '予約済み' : `${t}〜${END_TIMES[cIndex]}`} className={cellClass} onMouseDown={() => handleMouseDown(rIndex, cIndex, status)} onMouseEnter={() => handleMouseEnter(rIndex, cIndex)}>
+                  <td key={t} title={status === 'outside' ? '営業時間外' : status === 'closed' ? '休館・制限時間帯' : status === 'occupied' ? '予約済み' : `${t}〜${END_TIMES[cIndex]}`} className={cellClass} data-r={rIndex} data-c={cIndex} onMouseDown={() => handleMouseDown(rIndex, cIndex, status)} onMouseEnter={() => handleMouseEnter(rIndex, cIndex)}>
                       <div className="w-full h-full"></div>
                   </td>
                 );
@@ -538,6 +702,17 @@ function EditReservationModal({ reservation, groups, allReservations, closedDays
       else if (groupData.type === 'external' && targetDateObj > getEndOfMonth(baseMonthDate, 1)) { overrideMsgs.push(`・一般・団体の予約可能期間（2ヶ月分保有）を超えています。`); requiresAdminOverride = true; }
     }
 
+    // 予約時間上限チェック（2/1以降：平日2時間／土日・祝日4時間）
+    // 既存予約は保護：利用者が時間を延長する場合のみ上限を判定（管理者は対象外）
+    const isExtension = calculateDurationMinutes(startTime, endTime) > calculateDurationMinutes(reservation.startTime, reservation.endTime);
+    const durationViolation = (!isAdmin && isExtension)
+      ? getDurationLimitViolation(reservation.date, startTime, endTime, groupData.type, allReservations, reservation.groupId, reservation.id)
+      : null;
+    if (durationViolation) {
+      overrideMsgs.push(durationViolation);
+      requiresAdminOverride = true;
+    }
+
     // 月間利用枠チェック（統一ロジック）
     const limitType = groupData.limitType || (groupData.isExemptFromLimit ? 'unlimited' : '20');
     const isExempt = limitType === 'unlimited';
@@ -562,7 +737,7 @@ function EditReservationModal({ reservation, groups, allReservations, closedDays
       if (isAdmin) {
         if (!window.confirm("【管理者特権】以下の制限に抵触しています：\n" + overrideMsgs.join('\n') + "\n\n無視して変更しますか？")) return;
       } else {
-        return alert("予約変更エラー：\n" + overrideMsgs.join('\n'));
+        return alert("予約変更エラー：\n" + overrideMsgs.join('\n') + (overrideMsgs.some(m => m.includes('総務の許可')) ? "\n\n※上限を超えて利用したい場合は、総務にご相談ください。" : ''));
       }
     }
 
@@ -664,7 +839,7 @@ export default function App() {
   const [reports, setReports] = useState([]); 
   const [announcementText, setAnnouncementText] = useState(''); 
   const [penaltySettings, setPenaltySettings] = useState({ secondPenaltyDays: 30 });
-  const [operatingHours, setOperatingHours] = useState({ holidayStartTime: '08:30', holidayEndTime: '21:00' });
+  const [operatingHours, setOperatingHours] = useState({ holidayStartTime: '08:00', holidayEndTime: '21:00' });
   const [isLoading, setIsLoading] = useState(true);
   const [editingReservation, setEditingReservation] = useState(null);
   const [loginAttempts, setLoginAttempts] = useState(0);
@@ -768,7 +943,7 @@ export default function App() {
         if (docSnap.exists()) {
           const d = docSnap.data();
           setOperatingHours({
-            holidayStartTime: d.holidayStartTime || '08:30',
+            holidayStartTime: d.holidayStartTime || '08:00',
             holidayEndTime: d.holidayEndTime || '21:00'
           });
         }
@@ -1296,6 +1471,75 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
 
   const toggleEquipment = (item) => setEquipment(prev => prev.includes(item) ? prev.filter(i => i !== item) : [...prev, item]);
 
+  // --- 入力途中でわかるリアルタイムチェック（確認ボタンを押す前に表示） ---
+  const selectedMinutes = (formData.startTime && formData.endTime) ? Math.max(0, calculateDurationMinutes(formData.startTime, formData.endTime)) : 0;
+  // 1日あたりの上限（利用者のみ・利用日のルールで判定）
+  const dailyCapInfo = useMemo(() => {
+    if (isAdmin || !selectedDate || !currentGroupId || userType === 'soumu') return null;
+    const info = getDurationLimitInfo(selectedDate);
+    if (!info) return null;
+    const usedMinutes = reservations
+      .filter(r => r.groupId === currentGroupId && r.date === selectedDate && r.status !== 'cancelled')
+      .reduce((sum, r) => sum + calculateDurationMinutes(r.startTime, r.endTime), 0);
+    return { ...info, usedMinutes, remainingMinutes: Math.max(0, info.limitMinutes - usedMinutes) };
+  }, [isAdmin, selectedDate, currentGroupId, userType, reservations]);
+  // 月間利用枠（選択日の月）
+  const monthlyQuotaInfo = useMemo(() => {
+    if (!selectedDate || !selectedGroupData) return null;
+    const limitType = selectedGroupData.limitType || (selectedGroupData.isExemptFromLimit ? 'unlimited' : '20');
+    if (limitType === 'unlimited') return { unlimited: true };
+    const limitMinutes = limitType === '30' ? 30 * 60 : 20 * 60;
+    const monthStr = String(selectedDate).substring(0, 7);
+    const usedMinutes = reservations
+      .filter(r => r.groupId === currentGroupId && String(r.date || '').startsWith(monthStr) && isQuotaConsuming(r))
+      .reduce((sum, r) => sum + calculateDurationMinutes(r.startTime, r.endTime), 0);
+    return { unlimited: false, limitMinutes, usedMinutes, remainingMinutes: Math.max(0, limitMinutes - usedMinutes), monthStr };
+  }, [selectedDate, selectedGroupData, reservations, currentGroupId]);
+  const selectedDayHours = selectedDate ? getOperatingHoursForDate(selectedDate, operatingHours) : null;
+  const isOutsideHoursLive = Boolean(selectedDayHours && formData.startTime && formData.endTime && (formData.startTime < selectedDayHours.open || formData.endTime > selectedDayHours.close));
+  const isDailyCapOverLive = Boolean(dailyCapInfo && selectedMinutes > dailyCapInfo.remainingMinutes);
+  const isMonthlyOverLive = Boolean(SHOW_MONTHLY_QUOTA_IN_CHECK && monthlyQuotaInfo && !monthlyQuotaInfo.unlimited && selectedMinutes > monthlyQuotaInfo.remainingMinutes);
+  const isTooManyCourtsLive = !isAdmin && selectedFacilities.includes('体育館') && selectedCourts.length > 3;
+  // --- 空いている時間の候補（選択中のコート・多目的室がすべて空いている時間帯） ---
+  const suggestionTargetCourts = selectedFacilities.includes('体育館') ? selectedCourts : [];
+  const suggestionUseRoom = selectedFacilities.includes('多目的室');
+  const freeWindows = useMemo(() => {
+    if (!selectedDate || (suggestionTargetCourts.length === 0 && !suggestionUseRoom)) return [];
+    const { open, close } = getOperatingHoursForDate(selectedDate, operatingHours);
+    const dayClosures = closedDays.filter(cd => cd.date === selectedDate);
+    const dayRes = reservations.filter(r => r.date === selectedDate && r.status !== 'cancelled');
+    const isFree = (st, en) => {
+      if (st < open || en > close) return false;
+      if (dayClosures.some(cd => !cd.startTime || !cd.endTime || isTimeOverlapping(st, en, cd.startTime, cd.endTime))) return false;
+      return !dayRes.some(r => isTimeOverlapping(st, en, r.startTime, r.endTime) && (
+        (suggestionTargetCourts.length > 0 && String(r.place || '').includes('体育館') && Array.isArray(r.courts) && r.courts.some(c => suggestionTargetCourts.includes(c))) ||
+        (suggestionUseRoom && String(r.place || '').includes('多目的室'))
+      ));
+    };
+    const windows = []; let cur = null;
+    TIME_SLOTS.forEach((st, i) => {
+      const en = END_TIMES[i];
+      if (isFree(st, en)) {
+        if (cur && cur.end === st) cur.end = en;
+        else { cur = { start: st, end: en }; windows.push(cur); }
+      } else cur = null;
+    });
+    return windows;
+  }, [selectedDate, suggestionTargetCourts.join(','), suggestionUseRoom, reservations, closedDays, operatingHours]);
+  const hasSuggestionTarget = suggestionTargetCourts.length > 0 || suggestionUseRoom;
+  const isSelectionFreeLive = freeWindows.some(w => w.start <= formData.startTime && formData.endTime <= w.end);
+  const isSelectionConflictLive = Boolean(selectedDate && hasSuggestionTarget && selectedMinutes > 0 && !isSelectionFreeLive);
+  // 候補をタップ：希望の長さ（未入力なら2時間）を、空き時間・その日の残り上限の範囲で入れる
+  const applySuggestion = (w) => {
+    const windowMinutes = calculateDurationMinutes(w.start, w.end);
+    let length = Math.min(windowMinutes, selectedMinutes > 0 ? selectedMinutes : 120);
+    if (dailyCapInfo) length = Math.min(length, Math.floor(dailyCapInfo.remainingMinutes / 30) * 30);
+    if (length <= 0) return alert('この日の予約上限時間に達しているため、これ以上は予約できません。');
+    setFormData(prev => ({ ...prev, startTime: w.start, endTime: addMinutesToTime(w.start, length) }));
+  };
+
+  const fmtH = (m) => `${(m / 60).toFixed(1).replace(/\.0$/, '')}時間`;
+
   const handlePreSubmit = (e) => {
     e.preventDefault();
     if (!user) return alert("認証エラーです");
@@ -1347,6 +1591,13 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
       if (userType === 'external' && targetDateObj > getEndOfMonth(baseMonthDate, 1)) { adminOverrideMessages.push(`・一般・団体の予約可能期間（2ヶ月分保有）を超えています。`); requiresAdminOverride = true; break; }
     }
 
+    // 予約時間上限チェック（2/1以降：平日2時間／土日・祝日4時間、定期予約は日付ごとに判定）
+    // 利用者画面のみ適用（管理者の代理予約・特例登録は対象外）
+    if (!isAdmin) for (const d of partitionedDates.valid) {
+      const durationViolation = getDurationLimitViolation(d, formData.startTime, formData.endTime, userType, reservations, currentGroupId);
+      if (durationViolation) { adminOverrideMessages.push(durationViolation); requiresAdminOverride = true; break; }
+    }
+
     // 月間利用枠チェック（統一ロジック isQuotaConsuming を使用）
     const newBookingMinutes = calculateDurationMinutes(formData.startTime, formData.endTime);
     const monthlyNewBookings = {};
@@ -1373,7 +1624,7 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
 
     if (requiresAdminOverride) {
       if (isAdmin) { if (!window.confirm("【管理者特権】\n制限をオーバーしていますが無視して続行しますか？\n" + adminOverrideMessages.join('\n'))) return; } 
-      else { return alert("予約エラー：\n" + adminOverrideMessages.join('\n')); }
+      else { return alert("予約エラー：\n" + adminOverrideMessages.join('\n') + (adminOverrideMessages.some(m => m.includes('総務の許可')) ? "\n\n※上限を超えて利用したい場合は、総務にご相談ください。" : '')); }
     }
 
     for (const d of partitionedDates.valid) {
@@ -1470,11 +1721,23 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
             <div className="space-y-3 px-2 pt-2 animate-in fade-in duration-500">
               <label className="text-xs font-bold text-blue-700 flex items-center gap-2"><MousePointerClick className="w-5 h-5" /> スケジュールアシスタント（ドラッグで予約）</label>
               <p className="text-[10px] text-gray-500 font-bold mb-2">
-                ※ 表で「時間」と「場所」をマウスでなぞると自動で入力されます。<br/>
-                ※ 平日 08:30〜21:00 ／ 土日・祝日 {operatingHours.holidayStartTime}〜{operatingHours.holidayEndTime}
+                ※ 表で「時間」と「場所」をマウスでなぞると自動で入力されます（スマホは枠を長押ししてからなぞる／タップで30分選択）。<br/>
+                {(() => {
+                  const guideRule = getRulesForDate(selectedDate || todayStr);
+                  const guideHoliday = getHolidayHoursForRule(guideRule, operatingHours);
+                  const upcomingRule = getNextRuleChange(selectedDate || todayStr);
+                  return (
+                    <>
+                      ※ 平日 {guideRule.open}〜{guideRule.close} ／ 土日・祝日 {guideHoliday.open}〜{guideHoliday.close}<br/>
+                      {guideRule.durationLimit
+                        ? <>※ 1日あたりの予約は {getDurationLimitText(guideRule)} までです（超える場合は総務へご相談ください）。</>
+                        : upcomingRule && <>※ {formatRuleDateJa(upcomingRule.effectiveFrom)}以降の利用分から、開館 {upcomingRule.open}〜・1日あたりの予約上限（{getDurationLimitText(upcomingRule)}）が適用されます。</>}
+                    </>
+                  );
+                })()}
               </p>
               {selectedDate && !isSelectedDateAllClosed && !isSelectedDateOutOfPeriod ? (
-                <TimeGridSelector selectedDate={selectedDate} reservations={reservations} closedDays={closedDays} operatingHours={operatingHours} currentStartTime={formData.startTime} currentEndTime={formData.endTime} currentFacilities={selectedFacilities} currentCourts={selectedCourts} isAdmin={isAdmin} onSelectionChange={({ startTime, endTime, facilities, courts }) => { setFormData(prev => ({ ...prev, startTime, endTime })); setSelectedFacilities(facilities); setSelectedCourts(courts); }} />
+                <TimeGridSelector selectedDate={selectedDate} reservations={reservations} closedDays={closedDays} operatingHours={operatingHours} currentStartTime={formData.startTime} currentEndTime={formData.endTime} currentFacilities={selectedFacilities} currentCourts={selectedCourts} isAdmin={isAdmin} maxSelectableMinutes={dailyCapInfo ? dailyCapInfo.remainingMinutes : null} onSelectionChange={({ startTime, endTime, facilities, courts }) => { setFormData(prev => ({ ...prev, startTime, endTime })); setSelectedFacilities(facilities); setSelectedCourts(courts); }} />
               ) : (
                 <div className="bg-gray-50 border-2 border-gray-100 rounded-2xl p-8 text-center text-gray-400 font-bold">
                   {isSelectedDateAllClosed
@@ -1498,6 +1761,58 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
                   <input type="time" step="600" required value={formData.endTime} onChange={(e)=>setFormData({...formData, endTime:e.target.value})} className="bg-gray-50 p-4 rounded-2xl w-full text-center text-lg font-bold border-2 border-transparent focus:border-blue-500 focus:bg-white outline-none" />
                 </div>
               </div>
+              {/* リアルタイムチェック：最後まで進まなくても条件を満たしているかわかる */}
+              {selectedDate && (
+                <div className="mx-2 mt-4 bg-blue-50/60 border-2 border-blue-100 rounded-2xl p-4 space-y-2 text-xs font-bold">
+                  <p className="text-[10px] font-black text-blue-500 uppercase tracking-widest">入力内容チェック（リアルタイム）</p>
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="text-gray-600">選択中の時間</span>
+                    <span className="text-blue-900">{selectedMinutes > 0 ? `${formData.startTime}〜${formData.endTime}（${fmtH(selectedMinutes)}）` : '未選択'}</span>
+                  </div>
+                  {selectedDayHours && (
+                    <div className="flex justify-between items-center gap-2">
+                      <span className="text-gray-600">この日の利用可能時間</span>
+                      <span className={isOutsideHoursLive ? 'text-red-600' : 'text-green-700'}>{selectedDayHours.open}〜{selectedDayHours.close}{isOutsideHoursLive ? '（時間外です）' : selectedMinutes > 0 ? '（OK）' : ''}</span>
+                    </div>
+                  )}
+                  {dailyCapInfo && (
+                    <div className="flex justify-between items-center gap-2">
+                      <span className="text-gray-600">1日の上限（{dailyCapInfo.label} {fmtH(dailyCapInfo.limitMinutes)}）</span>
+                      <span className={isDailyCapOverLive ? 'text-red-600' : 'text-green-700'}>残り {fmtH(dailyCapInfo.remainingMinutes)}{dailyCapInfo.usedMinutes > 0 ? `（同日予約済 ${fmtH(dailyCapInfo.usedMinutes)}）` : ''}{isDailyCapOverLive ? ' → 超過しています' : ''}</span>
+                    </div>
+                  )}
+                  {SHOW_MONTHLY_QUOTA_IN_CHECK && monthlyQuotaInfo && (
+                    <div className="flex justify-between items-center gap-2">
+                      <span className="text-gray-600">今月の利用枠</span>
+                      <span className={isMonthlyOverLive ? 'text-red-600' : 'text-green-700'}>{monthlyQuotaInfo.unlimited ? '無制限' : `残り ${fmtH(monthlyQuotaInfo.remainingMinutes)} ／ ${fmtH(monthlyQuotaInfo.limitMinutes)}`}{isMonthlyOverLive ? ' → 超過しています' : ''}</span>
+                    </div>
+                  )}
+                  {isTooManyCourtsLive && <p className="text-red-600">・コートは最大3面までです（現在 {selectedCourts.length}面）</p>}
+                  {(isDailyCapOverLive || isOutsideHoursLive) && !isAdmin && <p className="text-[10px] text-red-500">※このままでは予約できません。時間を短くするか、上限を超える場合は総務にご相談ください。</p>}
+                  {isRecurring && <p className="text-[10px] text-indigo-500">※定期予約は、各日付ごとの上限を確認ボタンで一括チェックします。</p>}
+                  {/* 空いている時間の候補 */}
+                  <div className={`pt-2 mt-1 border-t ${isSelectionConflictLive ? 'border-red-200' : 'border-blue-100'}`}>
+                    <p className={`text-[11px] font-black mb-2 ${isSelectionConflictLive ? 'text-red-600' : 'text-blue-700'}`}>
+                      {isSelectionConflictLive ? '選択した時間は空いていません。空いている時間の候補：' : '空いている時間の候補'}
+                      {hasSuggestionTarget && <span className="text-[10px] text-gray-500 font-bold ml-1">（{[suggestionTargetCourts.length > 0 ? `コート${suggestionTargetCourts.join(',')}` : null, suggestionUseRoom ? '多目的室' : null].filter(Boolean).join('・')}）</span>}
+                    </p>
+                    {!hasSuggestionTarget ? (
+                      <p className="text-[10px] text-gray-400">コートまたは多目的室を選ぶと、空いている時間が表示されます。</p>
+                    ) : freeWindows.length === 0 ? (
+                      <p className="text-[10px] text-gray-500">この日は選択中の場所に空き時間がありません。別のコートや日付をお試しください。</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {freeWindows.slice(0, 8).map(w => (
+                          <button key={w.start} type="button" onClick={() => applySuggestion(w)} className="bg-white border-2 border-blue-200 text-blue-800 px-3 py-1.5 rounded-xl text-[11px] font-black hover:bg-blue-100 hover:border-blue-400 transition-colors">
+                            {w.start}〜{w.end}<span className="text-[9px] text-gray-500 font-bold ml-1">（{fmtH(calculateDurationMinutes(w.start, w.end))}空き）</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {hasSuggestionTarget && freeWindows.length > 0 && <p className="text-[10px] text-gray-400 mt-1">※候補をタップすると開始・終了時間が入ります（希望の長さ、未入力なら2時間。上限の範囲内で調整）。</p>}
+                  </div>
+                </div>
+              )}
               <div className="space-y-4 pt-6">
                 <div className="space-y-3 px-2">
                   <label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest px-1">利用施設 (複数選択可) *</label>
@@ -1560,8 +1875,8 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
       </div>
 
       <div className="flex flex-col items-center pt-10 space-y-6">
-        <button type="submit" disabled={isSubmitting || (partitionedDates.valid.length === 0) || isSelectedDateOutOfPeriod || isRecurringEndOutOfPeriod} className="w-full max-w-lg bg-blue-600 text-white py-5 rounded-[2rem] font-bold text-xl hover:bg-blue-700 transition-all shadow-xl active:scale-95 disabled:bg-gray-300 disabled:cursor-not-allowed flex items-center justify-center">
-          {(isSelectedDateOutOfPeriod || isRecurringEndOutOfPeriod) ? '予約可能期間外の日程が含まれています' : (partitionedDates.valid.length === 0) ? '予約可能な日程がありません' : '予約内容を確認する'}
+        <button type="submit" disabled={isSubmitting || (partitionedDates.valid.length === 0) || isSelectedDateOutOfPeriod || isRecurringEndOutOfPeriod || (!isAdmin && (isDailyCapOverLive || isTooManyCourtsLive))} className="w-full max-w-lg bg-blue-600 text-white py-5 rounded-[2rem] font-bold text-xl hover:bg-blue-700 transition-all shadow-xl active:scale-95 disabled:bg-gray-300 disabled:cursor-not-allowed flex items-center justify-center">
+          {(isSelectedDateOutOfPeriod || isRecurringEndOutOfPeriod) ? '予約可能期間外の日程が含まれています' : (!isAdmin && isDailyCapOverLive) ? '1日の上限時間を超えています' : (!isAdmin && isTooManyCourtsLive) ? 'コートは最大3面までです' : (partitionedDates.valid.length === 0) ? '予約可能な日程がありません' : '予約内容を確認する'}
         </button>
       </div>
     </form>
@@ -1864,7 +2179,7 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
   const [newGroupLimitType, setNewGroupLimitType] = useState('20');
   const [editAnnouncementText, setEditAnnouncementText] = useState('');
   const [editPenaltySettings, setEditPenaltySettings] = useState({ secondPenaltyDays: 30 });
-  const [editOperatingHours, setEditOperatingHours] = useState({ holidayStartTime: '08:30', holidayEndTime: '21:00' });
+  const [editOperatingHours, setEditOperatingHours] = useState({ holidayStartTime: '08:00', holidayEndTime: '21:00' });
   const [groupSearchTerm, setGroupSearchTerm] = useState('');
   const [resFilterPeriod, setResFilterPeriod] = useState('upcoming');
   const [resFilterGroup, setResFilterGroup] = useState('all');
@@ -2127,7 +2442,7 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
         {/* 🟡① 休日・祝日の開館時間設定 */}
         <div className="bg-white p-6 rounded-[2rem] border-2 border-teal-50 shadow-xl space-y-4">
           <h3 className="font-bold text-lg flex items-center text-teal-900"><Clock className="w-5 h-5 mr-2 text-teal-600" /> 休日・祝日の開館時間設定</h3>
-          <p className="text-[11px] font-bold text-gray-500">土日・祝日の予約可能時間帯を設定します（タイムライン・規約画面に即時反映されます）。</p>
+          <p className="text-[11px] font-bold text-gray-500">土日・祝日の予約可能時間帯を設定します（タイムライン・規約画面に即時反映されます）。※各利用日のルールの開館〜閉館時間より広くは設定されません（2027/1/31以前は8:30開館、2/1以降は8:00開館に自動切替）。</p>
           <div className="bg-teal-50/70 p-4 rounded-2xl border border-teal-100 space-y-3">
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -2140,8 +2455,8 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
               </div>
             </div>
             <div className="flex gap-2">
-              <button type="button" onClick={() => setEditOperatingHours({ holidayStartTime: '08:30', holidayEndTime: '17:00' })} className="flex-1 text-[10px] font-bold bg-white border border-teal-200 text-teal-700 py-1.5 rounded-lg hover:bg-teal-100">8:30〜17:00</button>
-              <button type="button" onClick={() => setEditOperatingHours({ holidayStartTime: '08:30', holidayEndTime: '21:00' })} className="flex-1 text-[10px] font-bold bg-white border border-teal-200 text-teal-700 py-1.5 rounded-lg hover:bg-teal-100">8:30〜21:00</button>
+              <button type="button" onClick={() => setEditOperatingHours({ holidayStartTime: '08:00', holidayEndTime: '17:00' })} className="flex-1 text-[10px] font-bold bg-white border border-teal-200 text-teal-700 py-1.5 rounded-lg hover:bg-teal-100">8:00〜17:00</button>
+              <button type="button" onClick={() => setEditOperatingHours({ holidayStartTime: '08:00', holidayEndTime: '21:00' })} className="flex-1 text-[10px] font-bold bg-white border border-teal-200 text-teal-700 py-1.5 rounded-lg hover:bg-teal-100">8:00〜21:00</button>
             </div>
             <button type="button" onClick={handleUpdateOperatingHours} className="w-full bg-teal-600 text-white py-2.5 rounded-xl font-bold text-sm hover:bg-teal-700 shadow-md active:scale-95 transition-all">開館時間を保存</button>
           </div>
@@ -2750,6 +3065,13 @@ function MonthlyPrintView({ reservations, closedDays, operatingHours, monthStr, 
 
 // --- 規約画面（開館時間・ペナルティ日数に連動） ---
 function RulesView({ operatingHours, penaltySettings }) {
+  // 今日の日付に応じて規約の表示を自動切替（ルール変更日を過ぎると新ルールのみ表示）
+  const now = useNow(60000);
+  const todayStr = formatDateStr(now);
+  const currentRule = getRulesForDate(todayStr);
+  const currentHoliday = getHolidayHoursForRule(currentRule, operatingHours);
+  const nextRule = getNextRuleChange(todayStr);
+  const nextHoliday = nextRule ? getHolidayHoursForRule(nextRule, operatingHours) : null;
   return (
     <div className="max-w-4xl mx-auto bg-white p-10 sm:p-16 rounded-[3.5rem] border shadow-2xl animate-in fade-in zoom-in-95 duration-500">
       <h2 className="text-3xl font-bold mb-12 border-b-8 border-blue-500 pb-6 text-blue-900 flex justify-between items-center tracking-tight">
@@ -2761,11 +3083,17 @@ function RulesView({ operatingHours, penaltySettings }) {
             <h3 className="flex items-center text-blue-800 text-2xl mb-8 border-l-[10px] border-blue-700 pl-6 tracking-tight font-black">① 利用時間・休館</h3>
             <div className="bg-gray-50 p-8 rounded-[3rem] space-y-8 shadow-inner border-2 border-white leading-relaxed">
               <div className="space-y-4">
-                <div className="flex justify-between items-center text-xl"><span>平日</span><span className="bg-gray-900 text-white px-5 py-1.5 rounded-2xl shadow-xl font-mono">08:30 - 21:00</span></div>
-                <div className="flex justify-between items-center text-xl"><span>土日・祝日</span><span className="bg-gray-900 text-white px-5 py-1.5 rounded-2xl shadow-xl font-mono">{operatingHours.holidayStartTime} - {operatingHours.holidayEndTime}</span></div>
+                <div className="flex justify-between items-center text-xl"><span>平日</span><span className="bg-gray-900 text-white px-5 py-1.5 rounded-2xl shadow-xl font-mono">{currentRule.open} - {currentRule.close}</span></div>
+                <div className="flex justify-between items-center text-xl"><span>土日・祝日</span><span className="bg-gray-900 text-white px-5 py-1.5 rounded-2xl shadow-xl font-mono">{currentHoliday.open} - {currentHoliday.close}</span></div>
               </div>
               <div className="pt-8 border-t-2 border-gray-100 space-y-4">
                 <p className="text-base text-blue-600 font-black tracking-tighter leading-none">日曜日もご予約・ご利用いただけます。</p>
+                {currentRule.durationLimit && (
+                  <p className="text-sm text-gray-700 font-bold leading-relaxed">1日あたりの予約上限：{getDurationLimitText(currentRule)}<br/><span className="text-xs text-gray-500">※上限を超える場合は、総務に相談し許可がおりた場合のみ利用できます。</span></p>
+                )}
+                {nextRule && (
+                  <p className="text-sm text-orange-700 font-bold leading-relaxed">【{formatRuleDateJa(nextRule.effectiveFrom)}の利用分から変更】<br/>開館時間：平日 {nextRule.open} - {nextRule.close}／土日・祝日 {nextHoliday.open} - {nextHoliday.close}{nextRule.durationLimit && <><br/>1日あたりの予約上限：{getDurationLimitText(nextRule)}<br/><span className="text-xs text-gray-500">※上限を超える場合は、総務に相談し許可がおりた場合のみ利用できます。</span></>}</p>
+                )}
               </div>
             </div>
           </section>
