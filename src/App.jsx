@@ -288,10 +288,15 @@ const getDurationLimitViolation = (dateStr, startTime, endTime, groupType, exist
   return `・${dateStr} は${info.label}のため、1日あたりの予約は最大${info.limitMinutes / 60}時間までです（同日の合計 ${(total / 60).toFixed(1)}時間／総務の許可が必要です）。`;
 };
 
-// --- iPadチェックイン状況（CheckInApp.jsx が保存する checkedIn / actualUserCount を表示） ---
-const getCheckInLabel = (res, todayStr) => {
+// --- iPadチェックイン状況（CheckInApp.jsx が保存する checkedIn / checkInStatus / actualUserCount を表示） ---
+// checkInStatus：'checked_in'＝受付済、'no_show_penalized'＝未チェックインでペナルティ付与、'exempted'＝ペナルティ免除
+const getCheckInLabel = (res, todayStr, groupsList = []) => {
   if (res.checkedIn) return 'チェックイン済';
   if (res.status === 'cancelled') return '-';
+  // 総務の予約は CheckInApp の受付・ペナルティ対象外
+  if (res.userType === 'soumu' || groupsList.find(g => g.id === res.groupId)?.type === 'soumu') return '受付対象外（総務）';
+  if (res.checkInStatus === 'no_show_penalized') return '未チェックイン（ペナルティ付与）';
+  if (res.checkInStatus === 'exempted') return '未チェックイン（免除）';
   const now = new Date();
   const nowHM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
   if (res.date < todayStr || (res.date === todayStr && String(res.startTime || '') <= nowHM)) return '未チェックイン';
@@ -1332,7 +1337,7 @@ function CalendarView({ reservations, closedDays, operatingHours, groups = [], i
                       <span className="text-gray-500">想定人数: {res.userCount}名{res.actualUserCount != null && res.actualUserCount !== '' ? <span className="text-red-800"> ／ 実人数: {res.actualUserCount}名</span> : null}</span>
                       <span className="text-red-700 bg-red-200/50 px-2 py-1 rounded">ID: {groups.find(g => g.id === res.groupId)?.authId || res.authId || '-'}</span>
                     </div>
-                    {(() => { const ck = getCheckInLabel(res, todayStr); return <span className={`mt-2 self-start text-[10px] font-black px-2 py-0.5 rounded ${ck === 'チェックイン済' ? 'bg-green-600 text-white' : ck === '未チェックイン' ? 'bg-orange-500 text-white' : 'bg-gray-200 text-gray-600'}`}>{ck}</span>; })()}
+                    {(() => { const ck = getCheckInLabel(res, todayStr, groups); return <span className={`mt-2 self-start text-[10px] font-black px-2 py-0.5 rounded ${ck === 'チェックイン済' ? 'bg-green-600 text-white' : ck.startsWith('未チェックイン') ? 'bg-orange-500 text-white' : 'bg-gray-200 text-gray-600'}`}>{ck}</span>; })()}
                   </div>
                 );
               })
@@ -2497,7 +2502,7 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
   const exportToCSV = () => {
     const todayStrCsv = formatDateStr(new Date());
     const headers = ["ステータス", "利用日", "開始", "終了", "場所", "コート", "団体名", "団体ID", "使用人数", "チェックイン", "実利用人数", "キャンセル理由"];
-    const rows = filteredAndSortedReservations.map(r => [ r.status==='cancelled'?'キャンセル':'有効', r.date||'-', r.startTime||'-', r.endTime||'-', r.place||'-', Array.isArray(r.courts)?r.courts.join(' / '):'-', r.name||'-', groups.find(g => g.id === r.groupId)?.authId || r.authId || '-', r.userCount||'-', getCheckInLabel(r, todayStrCsv), (r.actualUserCount != null && r.actualUserCount !== '') ? r.actualUserCount : '-', r.cancelReason||'-' ]);
+    const rows = filteredAndSortedReservations.map(r => [ r.status==='cancelled'?'キャンセル':'有効', r.date||'-', r.startTime||'-', r.endTime||'-', r.place||'-', Array.isArray(r.courts)?r.courts.join(' / '):'-', r.name||'-', groups.find(g => g.id === r.groupId)?.authId || r.authId || '-', r.userCount||'-', getCheckInLabel(r, todayStrCsv, groups), (r.actualUserCount != null && r.actualUserCount !== '') ? r.actualUserCount : '-', r.cancelReason||'-' ]);
     const csvContent = "\uFEFF" + [headers, ...rows].map(e=>e.join(",")).join("\n");
     const link = document.createElement("a"); link.href = URL.createObjectURL(new Blob([csvContent], {type:'text/csv;charset=utf-8;'})); link.download = `reservations.csv`; link.click();
   };
@@ -2798,9 +2803,9 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
                   )}
                 </div>
                 <div className="text-sm font-bold text-gray-600">{res.place} {res.courts ? `(${Array.isArray(res.courts) ? res.courts.join(', ') : res.courts})` : ''} | {res.name}</div>
-                {res.status !== 'cancelled' && (() => { const ck = getCheckInLabel(res, formatDateStr(new Date())); return (
+                {res.status !== 'cancelled' && (() => { const ck = getCheckInLabel(res, formatDateStr(new Date()), groups); return (
                   <div className="flex flex-wrap gap-2 pt-1 text-[10px] font-black">
-                    <span className={`px-2 py-0.5 rounded ${ck === 'チェックイン済' ? 'bg-green-100 text-green-700 border border-green-200' : ck === '未チェックイン' ? 'bg-orange-100 text-orange-700 border border-orange-200' : 'bg-gray-100 text-gray-500 border border-gray-200'}`}>{ck}</span>
+                    <span className={`px-2 py-0.5 rounded ${ck === 'チェックイン済' ? 'bg-green-100 text-green-700 border border-green-200' : ck.startsWith('未チェックイン') ? 'bg-orange-100 text-orange-700 border border-orange-200' : 'bg-gray-100 text-gray-500 border border-gray-200'}`}>{ck}</span>
                     <span className="px-2 py-0.5 rounded bg-gray-50 text-gray-600 border border-gray-200">想定 {res.userCount || '-'}名{res.actualUserCount != null && res.actualUserCount !== '' ? ` ／ 実人数 ${res.actualUserCount}名` : ''}</span>
                   </div>
                 ); })()}
