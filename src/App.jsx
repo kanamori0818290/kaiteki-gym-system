@@ -209,8 +209,10 @@ const formatRuleDateJa = (dateStr) => {
 const laterTime = (a, b) => (String(a) > String(b) ? a : b);
 const earlierTime = (a, b) => (String(a) < String(b) ? a : b);
 // 土日・祝日の時間：管理画面の設定値を使い、ルールの開館〜閉館の範囲内に収める
+// ※旧デフォルト「08:30」が管理画面に保存されたままでも、ルールの開館時間を優先する（2/1以降に8:30開館のまま残るのを防止）
+const LEGACY_HOLIDAY_OPEN = '08:30';
 const getHolidayHoursForRule = (rule, operatingHours) => ({
-  open: laterTime(operatingHours?.holidayStartTime || rule.open, rule.open),
+  open: laterTime((operatingHours?.holidayStartTime && operatingHours.holidayStartTime !== LEGACY_HOLIDAY_OPEN) ? operatingHours.holidayStartTime : rule.open, rule.open),
   close: earlierTime(operatingHours?.holidayEndTime || rule.close, rule.close),
 });
 // 1日あたりの予約上限の案内文（上限なしのルールは空文字）
@@ -286,6 +288,16 @@ const getDurationLimitViolation = (dateStr, startTime, endTime, groupType, exist
   return `・${dateStr} は${info.label}のため、1日あたりの予約は最大${info.limitMinutes / 60}時間までです（同日の合計 ${(total / 60).toFixed(1)}時間／総務の許可が必要です）。`;
 };
 
+// --- iPadチェックイン状況（CheckInApp.jsx が保存する checkedIn / actualUserCount を表示） ---
+const getCheckInLabel = (res, todayStr) => {
+  if (res.checkedIn) return 'チェックイン済';
+  if (res.status === 'cancelled') return '-';
+  const now = new Date();
+  const nowHM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  if (res.date < todayStr || (res.date === todayStr && String(res.startTime || '') <= nowHM)) return '未チェックイン';
+  return '受付前';
+};
+
 // --- ペナルティ・月間枠消費の統一ロジック ---
 const isPenaltyTarget = (res) => {
   if (!res || !res.createdAt || !res.date) return false;
@@ -348,6 +360,11 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], operati
   const [dragStart, setDragStart] = useState(null);
   const [dragCurrent, setDragCurrent] = useState(null);
   const [isDragging, setIsDragging] = useState(false);
+  // タップ（クリック）で範囲選択：1回目＝開始枠、2回目＝終了枠
+  const [tapAnchor, setTapAnchor] = useState(null);
+  const [tapNotice, setTapNotice] = useState('');
+  const lastTouchAtRef = useRef(0);
+  useEffect(() => { setTapAnchor(null); setTapNotice(''); }, [selectedDate]);
 
   const occupiedMap = useMemo(() => {
     const map = {};
@@ -394,6 +411,7 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], operati
   }, [isDragging, dragStart, dragCurrent, occupiedMap]);
 
   const handleMouseDown = (r, c, status) => {
+    if (Date.now() - lastTouchAtRef.current < 800) return; // タッチ後の疑似マウス操作は無視
     if (status) return;
     if (maxSlots !== null && maxSlots < 1) return alert('この日の予約上限時間に達しているため、これ以上は予約できません。\n※上限を超えて利用したい場合は、総務にご相談ください。');
     setIsDragging(true); setDragStart({ r, c }); setDragCurrent({ r, c });
@@ -406,11 +424,56 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], operati
     }
     setDragCurrent({ r, c: nextC });
   };
-  // --- スマホ対応：長押し（約0.3秒）してからなぞる／タップで30分を選択 ---
+  // --- タップ（クリック）で範囲選択 ---
+  const LIMIT_MSG = 'この日の予約上限時間に達しているため、これ以上は予約できません。\n※上限を超えて利用したい場合は、総務にご相談ください。';
+  const handleTapCell = (r, c) => {
+    if (occupiedMap[`${r}-${c}`]) return;
+    if (maxSlots !== null && maxSlots < 1) { alert(LIMIT_MSG); return; }
+    const res = RESOURCES[r];
+    // 1回目：開始枠を決めて、その30分を仮選択
+    if (!tapAnchor) {
+      setTapAnchor({ r, c });
+      setTapNotice(`開始：${res.name} ${TIME_SLOTS[c]}〜　終了したい枠をタップしてください（同じ枠をもう一度タップで解除）`);
+      onSelectionChange({ startTime: TIME_SLOTS[c], endTime: END_TIMES[c], facilities: [res.type], courts: res.type === '体育館' ? [res.id] : [] });
+      return;
+    }
+    // 同じ枠をもう一度：開始枠の指定を解除（30分の選択は残す）
+    if (tapAnchor.r === r && tapAnchor.c === c) {
+      setTapAnchor(null); setTapNotice('');
+      return;
+    }
+    // 2回目：開始枠〜タップした枠までをまとめて選択
+    const minR = Math.min(tapAnchor.r, r); const maxR = Math.max(tapAnchor.r, r);
+    let minC = Math.min(tapAnchor.c, c); let maxC = Math.max(tapAnchor.c, c);
+    let clamped = false;
+    if (maxSlots !== null && (maxC - minC + 1) > maxSlots) {
+      clamped = true;
+      if (c >= tapAnchor.c) { minC = tapAnchor.c; maxC = tapAnchor.c + maxSlots - 1; }
+      else { maxC = tapAnchor.c; minC = tapAnchor.c - maxSlots + 1; }
+    }
+    for (let rr = minR; rr <= maxR; rr++) {
+      for (let cc = minC; cc <= maxC; cc++) {
+        if (occupiedMap[`${rr}-${cc}`]) {
+          setTapNotice('空いていない時間（予約済み・休館・時間外）が含まれています。別の終了枠をタップしてください。');
+          return;
+        }
+      }
+    }
+    const facilities = new Set(); const courts = [];
+    for (let rr = minR; rr <= maxR; rr++) {
+      facilities.add(RESOURCES[rr].type);
+      if (RESOURCES[rr].type === '体育館') courts.push(RESOURCES[rr].id);
+    }
+    onSelectionChange({ startTime: TIME_SLOTS[minC], endTime: END_TIMES[maxC], facilities: Array.from(facilities), courts });
+    setTapAnchor(null);
+    setTapNotice(clamped ? `1日の上限を超えるため、${TIME_SLOTS[minC]}〜${END_TIMES[maxC]} までにして選択しました。` : '');
+  };
+
+  // --- スマホ対応：長押し（約0.3秒）してからなぞる／タップで範囲選択 ---
   const gridRef = useRef(null);
   const latestRef = useRef({});
   const touchRef = useRef({ timer: null, startX: 0, startY: 0, cell: null, dragging: false, moved: false });
-  latestRef.current = { occupiedMap, maxSlots, handleMouseDown: null, handleMouseEnter: null, handleMouseUp: null, onSelectionChange };
+  latestRef.current = { occupiedMap, maxSlots, handleMouseDown: null, handleMouseEnter: null, handleMouseUp: null, handleTapCell: null, onSelectionChange };
   useEffect(() => {
     const el = gridRef.current;
     if (!el) return;
@@ -447,25 +510,25 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], operati
       const cell = getCell(t.clientX, t.clientY);
       if (cell) latestRef.current.handleMouseEnter(cell.r, cell.c);
     };
-    const onTouchEnd = () => {
+    const onTouchEnd = (e) => {
       const st = touchRef.current;
       clearTimeout(st.timer);
       const L = latestRef.current;
       if (st.dragging) {
+        lastTouchAtRef.current = Date.now();
+        if (e && e.cancelable) e.preventDefault();
         L.handleMouseUp();
-      } else if (!st.moved && st.cell && !L.occupiedMap[`${st.cell.r}-${st.cell.c}`]) {
-        // タップ：その30分枠だけを選択
-        if (L.maxSlots !== null && L.maxSlots < 1) { alert('この日の予約上限時間に達しているため、これ以上は予約できません。\n※上限を超えて利用したい場合は、総務にご相談ください。'); }
-        else {
-          const res = RESOURCES[st.cell.r];
-          L.onSelectionChange({ startTime: TIME_SLOTS[st.cell.c], endTime: END_TIMES[st.cell.c], facilities: [res.type], courts: res.type === '体育館' ? [res.id] : [] });
-        }
+      } else if (!st.moved && st.cell) {
+        // タップ：1回目＝開始枠、2回目＝終了枠で範囲選択
+        lastTouchAtRef.current = Date.now();
+        if (e && e.cancelable) e.preventDefault(); // 後から来る疑似マウス操作で二重に反応しないようにする
+        L.handleTapCell(st.cell.r, st.cell.c);
       }
       st.dragging = false; st.cell = null;
     };
     el.addEventListener('touchstart', onTouchStart, { passive: true });
     el.addEventListener('touchmove', onTouchMove, { passive: false });
-    el.addEventListener('touchend', onTouchEnd);
+    el.addEventListener('touchend', onTouchEnd, { passive: false });
     el.addEventListener('touchcancel', onTouchEnd);
     return () => {
       el.removeEventListener('touchstart', onTouchStart);
@@ -476,7 +539,14 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], operati
   }, []);
 
   const handleMouseUp = () => {
+    // クリック（1枠だけ）の場合は、タップと同じく「開始→終了」の範囲選択として扱う
+    if (isDragging && dragRect && dragRect.minR === dragRect.maxR && dragRect.minC === dragRect.maxC) {
+      setIsDragging(false); setDragStart(null); setDragCurrent(null);
+      handleTapCell(dragRect.minR, dragRect.minC);
+      return;
+    }
     if (isDragging && dragRect && !dragRect.conflict) {
+      setTapAnchor(null); setTapNotice('');
       const facilities = new Set(); const courts = [];
       for (let r = dragRect.minR; r <= dragRect.maxR; r++) {
         const res = RESOURCES[r];
@@ -490,8 +560,13 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], operati
   latestRef.current.handleMouseDown = handleMouseDown;
   latestRef.current.handleMouseEnter = handleMouseEnter;
   latestRef.current.handleMouseUp = handleMouseUp;
+  latestRef.current.handleTapCell = handleTapCell;
 
   return (
+    <>
+    {tapNotice && (
+      <p className={`text-[11px] font-black mb-2 px-3 py-2 rounded-xl border ${tapAnchor ? 'bg-orange-50 border-orange-200 text-orange-700' : 'bg-amber-50 border-amber-200 text-amber-700'}`}>{tapNotice}</p>
+    )}
     <div ref={gridRef} className="overflow-x-auto border-2 border-blue-100 rounded-2xl bg-white shadow-inner select-none relative max-w-full pb-2">
       <table className="w-full text-xs min-w-[1000px] border-collapse bg-white">
         <thead>
@@ -521,8 +596,9 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], operati
                     (resource.type === '多目的室' && currentFacilities.includes('多目的室')));
                   if (isSelected) cellClass += "bg-blue-600 shadow-inner ";
                 }
+                const isAnchor = !!tapAnchor && tapAnchor.r === rIndex && tapAnchor.c === cIndex;
                 return (
-                  <td key={t} title={status === 'outside' ? '営業時間外' : status === 'closed' ? '休館・制限時間帯' : status === 'occupied' ? '予約済み' : `${t}〜${END_TIMES[cIndex]}`} className={cellClass} data-r={rIndex} data-c={cIndex} onMouseDown={() => handleMouseDown(rIndex, cIndex, status)} onMouseEnter={() => handleMouseEnter(rIndex, cIndex)}>
+                  <td key={t} title={status === 'outside' ? '営業時間外' : status === 'closed' ? '休館・制限時間帯' : status === 'occupied' ? '予約済み' : `${t}〜${END_TIMES[cIndex]}`} className={cellClass} style={isAnchor ? { backgroundColor: '#fb923c', boxShadow: 'inset 0 0 0 2px #c2410c' } : undefined} data-r={rIndex} data-c={cIndex} onMouseDown={() => handleMouseDown(rIndex, cIndex, status)} onMouseEnter={() => handleMouseEnter(rIndex, cIndex)}>
                       <div className="w-full h-full"></div>
                   </td>
                 );
@@ -532,6 +608,7 @@ function TimeGridSelector({ selectedDate, reservations, closedDays = [], operati
         </tbody>
       </table>
     </div>
+    </>
   );
 }
 
@@ -985,13 +1062,15 @@ export default function App() {
     } catch(err) { console.error(err); alert('パスワードの更新に失敗しました。'); }
   };
 
+  // テスト用の簡易管理者ログイン（パスワード「admin」）。本番では false のままにしてください。
+  const ALLOW_SIMPLE_ADMIN_LOGIN = false;
   const handleAdminLogin = async (e) => {
     e.preventDefault();
     try {
       await signInWithEmailAndPassword(auth, emailInput, passInput);
       setShowLoginModal(false); setEmailInput(''); setPassInput(''); setActiveTab('admin'); setIsPortalAuthorized(true); setLoggedInGroupId(null); showToast('管理者としてログインしました');
     } catch (error) {
-      if (passInput === "admin" || (emailInput === "admin@example.com" && passInput === "admin")) {
+      if (ALLOW_SIMPLE_ADMIN_LOGIN && (passInput === "admin" || (emailInput === "admin@example.com" && passInput === "admin"))) {
         setShowLoginModal(false); setEmailInput(''); setPassInput(''); setActiveTab('admin'); setIsAdminMode(true); setIsPortalAuthorized(true); setLoggedInGroupId(null); showToast('管理者としてログインしました（簡易認証）');
       } else { alert('メールアドレスまたはパスワードが正しくありません。'); }
     }
@@ -1178,7 +1257,7 @@ export default function App() {
                 <div><h4 className="text-sm font-black text-yellow-800 mb-1 tracking-tight">管理者からのお知らせ</h4><p className="text-sm text-yellow-900 whitespace-pre-wrap font-bold leading-relaxed">{announcementText}</p></div>
               </div>
             )}
-            {activeTab === 'calendar' && <CalendarView reservations={reservations} closedDays={closedDays} operatingHours={operatingHours} isAdmin={isAdmin} loggedInGroup={loggedInGroup} onEditClick={handleCalendarEdit} onDeleteClick={handleCalendarDelete} onReserveClick={(d) => {setPreSelectedDate(d); setActiveTab('reserve');}} />}
+            {activeTab === 'calendar' && <CalendarView reservations={reservations} closedDays={closedDays} operatingHours={operatingHours} groups={groups} isAdmin={isAdmin} loggedInGroup={loggedInGroup} onEditClick={handleCalendarEdit} onDeleteClick={handleCalendarDelete} onReserveClick={(d) => {setPreSelectedDate(d); setActiveTab('reserve');}} />}
             {activeTab === 'reserve' && <ReservationForm initialDate={preSelectedDate} reservations={reservations} closedDays={closedDays} operatingHours={operatingHours} groups={groups} user={user} loggedInGroup={loggedInGroup} isAdmin={isAdmin} onSuccess={(msg) => {showToast(msg || '予約が完了しました。'); setActiveTab('calendar');}} />}
             {activeTab === 'cancel' && <CancelView reservations={reservations} groups={groups} penaltySettings={penaltySettings} isAdmin={isAdmin} loggedInGroup={loggedInGroup} onSuccess={(msg) => { showToast(msg || '予約を取り消しました'); setActiveTab('calendar'); }} />}
             {activeTab === 'report' && <ReportView groups={groups} user={user} isAdmin={isAdmin} loggedInGroup={loggedInGroup} onSuccess={(msg) => { showToast(msg); setActiveTab('calendar'); }} />}
@@ -1198,7 +1277,7 @@ export default function App() {
 }
 
 // --- 状況（カレンダー）画面 ---
-function CalendarView({ reservations, closedDays, operatingHours, isAdmin, loggedInGroup, onEditClick, onDeleteClick, onReserveClick }) {
+function CalendarView({ reservations, closedDays, operatingHours, groups = [], isAdmin, loggedInGroup, onEditClick, onDeleteClick, onReserveClick }) {
   const [currentDate, setCurrentDate] = useState(new Date());
   const [selectedDateStr, setSelectedDateStr] = useState(formatDateStr(new Date()));
   const handlePrevMonth = () => setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() - 1, 1));
@@ -1249,7 +1328,11 @@ function CalendarView({ reservations, closedDays, operatingHours, isAdmin, logge
                       <div className="flex justify-between items-center mb-2"><span className="font-black text-red-900 text-lg">{res.startTime} - {res.endTime}</span>{isUsing && <span className="bg-red-600 text-white text-[10px] font-black px-2 py-0.5 rounded animate-pulse">現在利用中</span>}</div>
                       <p className="font-black text-gray-800 text-sm truncate">{res.name}</p><p className="text-xs font-bold text-gray-500 mt-1">{res.place} {res.courts ? `(${Array.isArray(res.courts) ? res.courts.join(', ') : res.courts})` : ''}</p>
                     </div>
-                    <div className="mt-3 pt-3 border-t border-red-200/50 flex justify-between items-center text-xs font-bold"><span className="text-gray-500">想定人数: {res.userCount}名</span><span className="text-red-700 bg-red-200/50 px-2 py-1 rounded">ID: {res.authId || res.groupId}</span></div>
+                    <div className="mt-3 pt-3 border-t border-red-200/50 flex flex-wrap gap-1 justify-between items-center text-xs font-bold">
+                      <span className="text-gray-500">想定人数: {res.userCount}名{res.actualUserCount != null && res.actualUserCount !== '' ? <span className="text-red-800"> ／ 実人数: {res.actualUserCount}名</span> : null}</span>
+                      <span className="text-red-700 bg-red-200/50 px-2 py-1 rounded">ID: {groups.find(g => g.id === res.groupId)?.authId || res.authId || '-'}</span>
+                    </div>
+                    {(() => { const ck = getCheckInLabel(res, todayStr); return <span className={`mt-2 self-start text-[10px] font-black px-2 py-0.5 rounded ${ck === 'チェックイン済' ? 'bg-green-600 text-white' : ck === '未チェックイン' ? 'bg-orange-500 text-white' : 'bg-gray-200 text-gray-600'}`}>{ck}</span>; })()}
                   </div>
                 );
               })
@@ -1647,7 +1730,7 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
       const resCollection = collection(db, 'artifacts', appId, 'public', 'data', 'reservations');
       partitionedDates.valid.forEach(d => {
         batch.set(doc(resCollection), {
-          date: d, userType, groupId: currentGroupId, name: groupName, ...formData, 
+          date: d, userType, groupId: currentGroupId, authId: selectedGroupData?.authId || null, name: groupName, ...formData, 
           place: selectedFacilities.join(', '), courts: selectedFacilities.includes('体育館') ? selectedCourts : null,
           equipment, status: 'approved', createdAt: new Date().toISOString(), userId: user?.uid || 'anonymous', isRecurring: isRecurring
         });
@@ -1721,7 +1804,7 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
             <div className="space-y-3 px-2 pt-2 animate-in fade-in duration-500">
               <label className="text-xs font-bold text-blue-700 flex items-center gap-2"><MousePointerClick className="w-5 h-5" /> スケジュールアシスタント（ドラッグで予約）</label>
               <p className="text-[10px] text-gray-500 font-bold mb-2">
-                ※ 表で「時間」と「場所」をマウスでなぞると自動で入力されます（スマホは枠を長押ししてからなぞる／タップで30分選択）。<br/>
+                ※ 表で「時間」と「場所」をなぞると自動で入力されます（スマホは枠を長押ししてからなぞる）。開始の枠→終了の枠の順にタップ（クリック）しても範囲を選べます。<br/>
                 {(() => {
                   const guideRule = getRulesForDate(selectedDate || todayStr);
                   const guideHoliday = getHolidayHoursForRule(guideRule, operatingHours);
@@ -2171,6 +2254,8 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
   // 提案A：曜日指定（0:日 〜 6:土）
   const [closedWeekdays, setClosedWeekdays] = useState([0, 1, 2, 3, 4, 5, 6]);
   const [isSavingClosed, setIsSavingClosed] = useState(false);
+  const [selectedClosedIds, setSelectedClosedIds] = useState([]);
+  const [isDeletingClosed, setIsDeletingClosed] = useState(false);
 
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupType, setNewGroupType] = useState('external');
@@ -2356,6 +2441,14 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
     if (dates.length > 31 && !window.confirm(`対象日が ${dates.length}日分 あります。一括登録しますか？`)) {
       return;
     }
+    // 既存予約との重複チェック（予約は自動で取り消さず、警告のみ）
+    const dateSet = new Set(dates);
+    const overlapped = reservations.filter(r => r.status !== 'cancelled' && dateSet.has(r.date) && (!closedStartTime || isTimeOverlapping(closedStartTime, closedEndTime, r.startTime, r.endTime)));
+    if (overlapped.length > 0) {
+      const list = overlapped.sort((a, b) => String(a.date + a.startTime).localeCompare(String(b.date + b.startTime))).slice(0, 10).map(r => `・${r.date} ${r.startTime}-${r.endTime} ${r.name || ''}`).join('\n');
+      const more = overlapped.length > 10 ? `\n…ほか ${overlapped.length - 10}件` : '';
+      if (!window.confirm(`【注意】登録する休館・制限時間帯と重なる予約が ${overlapped.length}件 あります。\n${list}${more}\n\n※予約は自動では取り消されません。必要に応じて団体へ連絡のうえ個別に対応してください。\nこのまま登録しますか？`)) return;
+    }
 
     setIsSavingClosed(true);
     try {
@@ -2382,11 +2475,29 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
     }
   };
 
+  const toggleClosedSelect = (id) => setSelectedClosedIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
+  const removeSelectedClosedDays = async () => {
+    if (selectedClosedIds.length === 0) return;
+    if (!window.confirm(`選択した ${selectedClosedIds.length}件 の休館・固定枠を解除しますか？`)) return;
+    setIsDeletingClosed(true);
+    try {
+      for (let i = 0; i < selectedClosedIds.length; i += 400) {
+        const batch = writeBatch(db);
+        selectedClosedIds.slice(i, i + 400).forEach(id => batch.delete(doc(db, 'artifacts', appId, 'public', 'data', 'closed_days', id)));
+        await batch.commit();
+      }
+      setSelectedClosedIds([]);
+      onStatusUpdate();
+    } catch (err) { console.error(err); alert('一括解除に失敗しました'); }
+    finally { setIsDeletingClosed(false); }
+  };
+
   const removeClosedDay = async (id) => { if(window.confirm('解除しますか？')) { await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'closed_days', id)); onStatusUpdate(); } };
 
   const exportToCSV = () => {
-    const headers = ["ステータス", "利用日", "開始", "終了", "場所", "コート", "団体名", "使用人数", "キャンセル理由"];
-    const rows = filteredAndSortedReservations.map(r => [ r.status==='cancelled'?'キャンセル':'有効', r.date||'-', r.startTime||'-', r.endTime||'-', r.place||'-', Array.isArray(r.courts)?r.courts.join(', '):'-', r.name||'-', r.userCount||'-', r.cancelReason||'-' ]);
+    const todayStrCsv = formatDateStr(new Date());
+    const headers = ["ステータス", "利用日", "開始", "終了", "場所", "コート", "団体名", "団体ID", "使用人数", "チェックイン", "実利用人数", "キャンセル理由"];
+    const rows = filteredAndSortedReservations.map(r => [ r.status==='cancelled'?'キャンセル':'有効', r.date||'-', r.startTime||'-', r.endTime||'-', r.place||'-', Array.isArray(r.courts)?r.courts.join(' / '):'-', r.name||'-', groups.find(g => g.id === r.groupId)?.authId || r.authId || '-', r.userCount||'-', getCheckInLabel(r, todayStrCsv), (r.actualUserCount != null && r.actualUserCount !== '') ? r.actualUserCount : '-', r.cancelReason||'-' ]);
     const csvContent = "\uFEFF" + [headers, ...rows].map(e=>e.join(",")).join("\n");
     const link = document.createElement("a"); link.href = URL.createObjectURL(new Blob([csvContent], {type:'text/csv;charset=utf-8;'})); link.download = `reservations.csv`; link.click();
   };
@@ -2637,10 +2748,20 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
             </div>
           </form>
           <div className="pt-4 border-t border-red-50">
+             {closedDays.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 mb-2 text-[10px] font-bold">
+                <button type="button" onClick={() => setSelectedClosedIds(selectedClosedIds.length === closedDays.length ? [] : closedDays.map(cd => cd.id))} className="bg-white border border-red-200 text-red-700 px-2.5 py-1 rounded-lg hover:bg-red-100">{selectedClosedIds.length === closedDays.length ? '選択解除' : 'すべて選択'}</button>
+                {[...new Set(closedDays.map(cd => cd.reason).filter(Boolean))].slice(0, 5).map(reason => (
+                  <button key={reason} type="button" onClick={() => setSelectedClosedIds(closedDays.filter(cd => cd.reason === reason).map(cd => cd.id))} className="bg-white border border-red-200 text-red-700 px-2.5 py-1 rounded-lg hover:bg-red-100">「{reason}」を選択</button>
+                ))}
+                <button type="button" disabled={selectedClosedIds.length === 0 || isDeletingClosed} onClick={removeSelectedClosedDays} className="ml-auto bg-red-600 text-white px-3 py-1 rounded-lg hover:bg-red-700 disabled:bg-gray-300">{isDeletingClosed ? '解除中…' : `選択した${selectedClosedIds.length}件を解除`}</button>
+              </div>
+             )}
              <div className="max-h-40 overflow-y-auto space-y-2">
               {closedDays.sort((a,b)=>String(a.date || "").localeCompare(String(b.date || ""))).map(cd => (
                 <div key={cd.id} className="flex justify-between items-center bg-red-50 p-2 rounded border border-red-100 text-xs">
-                  <span className="font-bold text-red-800">{cd.date} {cd.startTime ? `(${cd.startTime}~${cd.endTime})` : '(終日)'} {cd.reason}</span>
+                  <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={selectedClosedIds.includes(cd.id)} onChange={() => toggleClosedSelect(cd.id)} className="accent-red-600" />
+                  <span className="font-bold text-red-800">{cd.date} {cd.startTime ? `(${cd.startTime}~${cd.endTime})` : '(終日)'} {cd.reason}</span></label>
                   <button onClick={()=>removeClosedDay(cd.id)} className="text-red-500 bg-white p-1 rounded border hover:bg-red-100"><X className="w-4 h-4"/></button>
                 </div>
               ))}
@@ -2677,6 +2798,12 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
                   )}
                 </div>
                 <div className="text-sm font-bold text-gray-600">{res.place} {res.courts ? `(${Array.isArray(res.courts) ? res.courts.join(', ') : res.courts})` : ''} | {res.name}</div>
+                {res.status !== 'cancelled' && (() => { const ck = getCheckInLabel(res, formatDateStr(new Date())); return (
+                  <div className="flex flex-wrap gap-2 pt-1 text-[10px] font-black">
+                    <span className={`px-2 py-0.5 rounded ${ck === 'チェックイン済' ? 'bg-green-100 text-green-700 border border-green-200' : ck === '未チェックイン' ? 'bg-orange-100 text-orange-700 border border-orange-200' : 'bg-gray-100 text-gray-500 border border-gray-200'}`}>{ck}</span>
+                    <span className="px-2 py-0.5 rounded bg-gray-50 text-gray-600 border border-gray-200">想定 {res.userCount || '-'}名{res.actualUserCount != null && res.actualUserCount !== '' ? ` ／ 実人数 ${res.actualUserCount}名` : ''}</span>
+                  </div>
+                ); })()}
               </div>
               <div className="flex gap-2 items-center">
                 {res.status === 'cancelled' ? <button onClick={()=>updateReservationStatus(res.id, 'approved')} className="bg-blue-50 text-blue-700 font-bold text-xs px-4 py-2 rounded-xl border border-blue-200">復元</button> : <button onClick={()=>updateReservationStatus(res.id, 'cancelled')} className="bg-yellow-50 text-yellow-700 font-bold text-xs px-4 py-2 rounded-xl border border-yellow-200">取消(枠消費)</button>}
@@ -3148,6 +3275,7 @@ function RulesView({ operatingHours, penaltySettings }) {
               <div className="bg-white p-4 rounded-2xl border border-red-100 text-xs font-bold text-gray-700 space-y-2">
                 <div className="text-red-600 font-black mb-1 border-b border-red-100 pb-1">■ ペナルティ対象</div>
                 <p>・当日キャンセル・無断キャンセル</p>
+                <p>・当日の受付iPadでの未チェックイン（予約終了時刻を過ぎても受付がない場合）</p>
                 <p className="text-[10px] text-gray-500 leading-relaxed mt-1">※前日までのキャンセルは対象外です（利用枠も戻ります）。<br />※予約後1時間以内の取り消しであればペナルティは課されません。</p>
               </div>
               <div className="bg-white p-4 rounded-2xl border border-red-100 text-xs font-bold text-gray-700 space-y-2">
@@ -3177,7 +3305,7 @@ function RulesView({ operatingHours, penaltySettings }) {
             <h3 className="flex items-center text-blue-800 text-2xl mb-8 border-l-[10px] border-blue-700 pl-6 tracking-tight font-black">⑤ 遵守事項</h3>
             <ul className="space-y-4 font-bold text-gray-700">
               <li className="flex items-start bg-gray-50/80 p-4 rounded-[2rem] border border-gray-100">
-                <span className="bg-blue-600 text-white w-6 h-6 rounded-full flex items-center justify-center text-[10px] mr-4 flex-shrink-0 font-black">1</span><p className="text-sm">アリーナ内は食事厳禁。食事は2階休憩スペースで。</p>
+                <span className="bg-blue-600 text-white w-6 h-6 rounded-full flex items-center justify-center text-[10px] mr-4 flex-shrink-0 font-black">1</span><p className="text-sm">飲食場所：指定場所にてお願いします。</p>
               </li>
               <li className="flex items-start bg-gray-50/80 p-4 rounded-[2rem] border border-gray-100">
                 <span className="bg-blue-600 text-white w-6 h-6 rounded-full flex items-center justify-center text-[10px] mr-4 flex-shrink-0 font-black">2</span><p className="text-sm">終了後は必ずモップ掛け。ゴミは各自持ち帰り。</p>
