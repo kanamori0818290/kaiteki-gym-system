@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken, signInWithEmailAndPassword, signOut } from 'firebase/auth';
-import { getFirestore, collection, addDoc, onSnapshot, deleteDoc, doc, updateDoc, writeBatch, setDoc } from 'firebase/firestore';
+import { getFirestore, collection, addDoc, onSnapshot, deleteDoc, doc, updateDoc, writeBatch, setDoc, deleteField } from 'firebase/firestore';
 
 // --- アイコン設定 (FontAwesome) ---
 const Calendar = ({className}) => <i className={`fas fa-calendar-alt ${className||''}`}></i>;
@@ -178,6 +178,49 @@ const isWeekendOrHoliday = (dateStr) => {
 
 // 入力内容チェック欄に「月間利用枠の残り」を表示するか（機能は実装済み。表示する場合は true にする）
 const SHOW_MONTHLY_QUOTA_IN_CHECK = false;
+// 月間利用枠（20時間/30時間）の上限チェックを行うか。2027/2/1以降は「1日あたりの上限」のみで運用するため false。
+// ※計算コードは残しているので、再開する場合は true にするだけで元に戻ります。
+const ENFORCE_MONTHLY_QUOTA = false;
+
+// --- 団体パスワードの暗号化（ハッシュ化） ---
+// パスワードそのものは保存せず、PBKDF2-SHA256 で変換した値（passwordHash）と団体ごとのランダム値（passwordSalt）だけを保存する。
+const DEFAULT_GROUP_PASSWORD = 'kaiteki-user';
+const PBKDF2_ITERATIONS = 100000;
+const bufToHex = (buf) => Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+const makePasswordSalt = () => { const a = new Uint8Array(16); crypto.getRandomValues(a); return bufToHex(a); };
+const hashGroupPassword = async (password, salt) => {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', enc.encode(String(password)), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: enc.encode(String(salt)), iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' }, key, 256);
+  return bufToHex(bits);
+};
+// 保存用のフィールドを作る（forCreate=true は新規登録用。既存データ更新時は平文の password 欄を削除する）
+const buildPasswordFields = async (password, forCreate = false) => {
+  const passwordSalt = makePasswordSalt();
+  const passwordHash = await hashGroupPassword(password, passwordSalt);
+  const fields = { passwordHash, passwordSalt, passwordIsDefault: password === DEFAULT_GROUP_PASSWORD, passwordUpdatedAt: new Date().toISOString() };
+  if (!forCreate) fields.password = deleteField();
+  return fields;
+};
+// 入力されたパスワードが正しいか（暗号化済み → 旧方式の平文 → 未設定なら初期パスワード の順で判定）
+const verifyGroupPassword = async (group, input) => {
+  if (!group) return false;
+  if (group.passwordHash && group.passwordSalt) return (await hashGroupPassword(input, group.passwordSalt)) === group.passwordHash;
+  if (group.password) return group.password === input;
+  return input === DEFAULT_GROUP_PASSWORD;
+};
+const getPasswordStatusLabel = (g) => {
+  if (g.passwordHash) return g.passwordIsDefault ? '初期パスワード（暗号化済）' : '設定済（暗号化済）';
+  if (g.password) return g.password === DEFAULT_GROUP_PASSWORD ? '初期パスワード（未暗号化）' : '設定済（未暗号化）';
+  return '初期パスワード';
+};
+const GROUP_TYPE_LABELS = { mcc: '部活', employee: '従業員', external: '一般', soumu: '総務' };
+const csvCell = (v) => { const t = (v === null || v === undefined) ? '' : String(v); return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+const downloadCsv = (filename, headers, rows) => {
+  const csv = '\uFEFF' + [headers, ...rows].map(r => r.map(csvCell).join(',')).join('\r\n');
+  const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' })); link.download = filename; link.click();
+};
+const hmToMinutes = (t) => { const [h, m] = String(t || '0:0').split(':').map(Number); return (h || 0) * 60 + (m || 0); };
 
 // 時刻（HH:MM）に分を加算するヘルパー
 const addMinutesToTime = (time, minutes) => {
@@ -627,8 +670,7 @@ function ChangePasswordModal({ loggedInGroup, onClose, onSuccess }) {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    const expectedCurrent = loggedInGroup?.password || 'kaiteki-user';
-    if (currentPass !== expectedCurrent) {
+    if (!(await verifyGroupPassword(loggedInGroup, currentPass))) {
       return alert('現在のパスワードが正しくありません。');
     }
     if (newPass.length < 6) {
@@ -643,9 +685,7 @@ function ChangePasswordModal({ loggedInGroup, onClose, onSuccess }) {
 
     setIsSubmitting(true);
     try {
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', loggedInGroup.id), {
-        password: newPass
-      });
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', loggedInGroup.id), await buildPasswordFields(newPass));
       onSuccess('パスワードを変更しました');
     } catch (err) {
       console.error(err);
@@ -810,7 +850,7 @@ function EditReservationModal({ reservation, groups, allReservations, closedDays
       }
     });
 
-    if (!isExempt && currentTotalMinutes + newMinutes > limitMinutes) {
+    if (ENFORCE_MONTHLY_QUOTA && !isExempt && currentTotalMinutes + newMinutes > limitMinutes) {
       overrideMsgs.push(`・月間予約上限（${limitMinutes/60}時間）を超過します。`);
       requiresAdminOverride = true;
     }
@@ -1037,13 +1077,21 @@ export default function App() {
 
   const showToast = (msg) => { setToastMessage(msg); setTimeout(() => setToastMessage(null), 3000); };
 
-  const handlePortalLogin = (e) => {
+  const handlePortalLogin = async (e) => {
     e.preventDefault();
     if (lockoutUntil && lockoutUntil > Date.now()) return;
-    const group = groups.find(g => String(g.authId || "").trim().toUpperCase() === portalIdInput.trim().toUpperCase() && (g.password === portalPassInput || (!g.password && portalPassInput === 'kaiteki-user')));
+    const candidates = groups.filter(g => String(g.authId || "").trim().toUpperCase() === portalIdInput.trim().toUpperCase());
+    let group = null;
+    try {
+      for (const g of candidates) { if (await verifyGroupPassword(g, portalPassInput)) { group = g; break; } }
+    } catch (err) { console.error(err); return alert('ログイン処理でエラーが発生しました。https のページで開いているか確認してください。'); }
     if (group) {
       setLoggedInGroupId(group.id); setLoginAttempts(0); setLockoutUntil(null); localStorage.removeItem('gym_login_attempts'); localStorage.removeItem('gym_lockout_until');
-      if (group.password === 'kaiteki-user' || !group.password) { setRequirePasswordChange(true); } 
+      // 旧方式（平文）のパスワードが残っている団体は、ログイン成功時に自動で暗号化して平文を削除
+      if (group.password && !group.passwordHash) {
+        try { await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', group.id), await buildPasswordFields(portalPassInput)); } catch (err) { console.warn('password migration skipped:', err); }
+      }
+      if (portalPassInput === DEFAULT_GROUP_PASSWORD) { setRequirePasswordChange(true); } 
       else { setIsPortalAuthorized(true); setPortalPassInput(''); }
     } else {
       const newAttempts = loginAttempts + 1; setLoginAttempts(newAttempts); localStorage.setItem('gym_login_attempts', newAttempts);
@@ -1061,7 +1109,7 @@ export default function App() {
     if (newPassword.length < 6) return alert('パスワードは6文字以上で設定してください。');
     if (newPassword === 'kaiteki-user') return alert('初期パスワード以外のパスワードを設定してください。');
     try {
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', loggedInGroup.id), { password: newPassword });
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', loggedInGroup.id), await buildPasswordFields(newPassword));
       setIsPortalAuthorized(true); setRequirePasswordChange(false); setPortalPassInput(''); setNewPassword(''); setNewPasswordConfirm('');
       showToast('パスワードを変更してログインしました');
     } catch(err) { console.error(err); alert('パスワードの更新に失敗しました。'); }
@@ -1102,7 +1150,7 @@ export default function App() {
         if (!window.confirm("【警告：ペナルティ対象のキャンセルです】\n\nこのキャンセルは当日・無断キャンセルのため、ペナルティ（予約停止）および月間枠消費の対象となります。\n本当にキャンセルを実行しますか？")) return;
       }
     } else {
-      if (!window.confirm(`【${targetRes.name}】の予約を取り消しますか？\n（※前日までの通常キャンセルのため、月間利用枠は戻ります）`)) return;
+      if (!window.confirm(`【${targetRes.name}】の予約を取り消しますか？\n${ENFORCE_MONTHLY_QUOTA ? '（※前日までの通常キャンセルのため、月間利用枠は戻ります）' : ''}`)) return;
     }
 
     try {
@@ -1705,7 +1753,7 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
         }
       });
 
-      if (!isExempt && currentTotalMinutes + additionalMinutes > limitMinutes) {
+      if (ENFORCE_MONTHLY_QUOTA && !isExempt && currentTotalMinutes + additionalMinutes > limitMinutes) {
         adminOverrideMessages.push(`・【${monthStr}】の月間予約上限（${limitMinutes/60}時間）を超過します。`); requiresAdminOverride = true;
       }
     }
@@ -2045,12 +2093,12 @@ function CancelView({ reservations, groups, penaltySettings, isAdmin, loggedInGr
 
     if (penaltyCountToAdd > 0) {
       const msg = targetList.length === 1
-        ? "【警告：ペナルティ対象のキャンセルです】\n当日・無断キャンセルのため、ペナルティ（予約停止）および月間枠消費の対象となります。\n本当にキャンセルを実行しますか？"
-        : `【警告：選択した ${targetList.length}件 のうち、${penaltyCountToAdd}件 がペナルティ対象です】\n当日・無断キャンセル分はペナルティ（予約停止）および月間枠消費の対象となります。\n本当にまとめてキャンセルを実行しますか？`;
+        ? `【警告：ペナルティ対象のキャンセルです】\n当日・無断キャンセルのため、ペナルティ（予約停止）${ENFORCE_MONTHLY_QUOTA ? 'および月間枠消費' : ''}の対象となります。\n本当にキャンセルを実行しますか？`
+        : `【警告：選択した ${targetList.length}件 のうち、${penaltyCountToAdd}件 がペナルティ対象です】\n当日・無断キャンセル分はペナルティ（予約停止）${ENFORCE_MONTHLY_QUOTA ? 'および月間枠消費' : ''}の対象となります。\n本当にまとめてキャンセルを実行しますか？`;
       if (!window.confirm(msg)) return;
     } else {
       const msg = targetList.length === 1
-        ? "この予約を取り消しますか？（※前日までのキャンセル・特例免除は月間利用枠が戻ります）"
+        ? `この予約を取り消しますか？${ENFORCE_MONTHLY_QUOTA ? '（※前日までのキャンセル・特例免除は月間利用枠が戻ります）' : ''}`
         : `選択した ${targetList.length}件 の予約をまとめて取り消しますか？`;
       if (!window.confirm(msg)) return;
     }
@@ -2123,7 +2171,7 @@ function CancelView({ reservations, groups, penaltySettings, isAdmin, loggedInGr
                   <input type="checkbox" checked={isExemptChecked} onChange={(e) => setIsExemptChecked(e.target.checked)} className="mt-1 w-4 h-4 text-red-600 rounded border-gray-300 focus:ring-red-500" />
                   <div>
                     <span className="text-sm font-black text-red-800 block">災害・大雪などによる特例免除として申告する（管理者専用）</span>
-                    <span className="text-[10px] font-bold text-red-600 block mt-1 leading-relaxed">※当日・無断キャンセルでもペナルティが免除され、利用枠も戻ります。</span>
+                    <span className="text-[10px] font-bold text-red-600 block mt-1 leading-relaxed">※当日・無断キャンセルでもペナルティが免除されます{ENFORCE_MONTHLY_QUOTA ? '（利用枠も戻ります）' : ''}。</span>
                   </div>
                 </label>
               </div>
@@ -2392,7 +2440,8 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
   const handleAddGroup = async (e) => {
     e.preventDefault(); if (!newGroupName || !newGroupAuthId) return;
     try {
-      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'groups'), { name: newGroupName, type: newGroupType, authId: newGroupAuthId.trim().toUpperCase(), password: newGroupPassword.trim(), limitType: newGroupLimitType, penaltyCount: 0, penaltyUntil: null, createdAt: new Date().toISOString() });
+      const pwFields = await buildPasswordFields(newGroupPassword.trim() || DEFAULT_GROUP_PASSWORD, true);
+      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'groups'), { name: newGroupName, type: newGroupType, authId: newGroupAuthId.trim().toUpperCase(), ...pwFields, limitType: newGroupLimitType, penaltyCount: 0, penaltyUntil: null, createdAt: new Date().toISOString() });
       setNewGroupName(''); setNewGroupAuthId(''); setNewGroupPassword('kaiteki-user'); setNewGroupLimitType('20'); onStatusUpdate();
     } catch(e) { alert("追加失敗"); }
   };
@@ -2405,7 +2454,32 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
     if (window.confirm(`月間利用枠を「${labels[next]}」に変更しますか？`)){ await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id), { limitType: next }); onStatusUpdate(); }
   };
   const updateGroupAuthId = async (id, cur, name) => { const n = window.prompt(`【${name}】の新しいID:`, cur); if (n && n.trim()!==cur){ await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id), { authId: n.trim().toUpperCase() }); onStatusUpdate(); } };
-  const updateGroupPassword = async (id, cur, name) => { const n = window.prompt(`【${name}】の新しいパスワード:`, cur||'kaiteki-user'); if (n && n.trim()!==''){ await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id), { password: n.trim() }); onStatusUpdate(); } };
+  const updateGroupPassword = async (id, cur, name) => {
+    const n = window.prompt(`【${name}】の新しいパスワードを入力してください。\n※暗号化して保存するため、保存後は管理者も確認できません。\n（初期パスワードに戻す場合は ${DEFAULT_GROUP_PASSWORD} と入力すると、次回ログイン時に変更を求めます）`, '');
+    if (n && n.trim() !== '') {
+      try { await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id), await buildPasswordFields(n.trim())); onStatusUpdate(); }
+      catch (err) { console.error(err); alert('パスワードの更新に失敗しました。'); }
+    }
+  };
+  const plainPasswordGroups = groups.filter(g => g.password && !g.passwordHash);
+  const [isMigratingPasswords, setIsMigratingPasswords] = useState(false);
+  const migrateAllPasswords = async () => {
+    if (plainPasswordGroups.length === 0) return;
+    if (!window.confirm(`暗号化されていないパスワードが ${plainPasswordGroups.length}団体 分あります。\nすべて暗号化して、平文のパスワードを削除しますか？\n\n※実行後は管理画面でもパスワードの文字は表示されなくなります（各団体のログインはこれまでどおりのパスワードで可能です）。`)) return;
+    setIsMigratingPasswords(true);
+    try {
+      for (let i = 0; i < plainPasswordGroups.length; i += 400) {
+        const batch = writeBatch(db);
+        for (const g of plainPasswordGroups.slice(i, i + 400)) {
+          batch.update(doc(db, 'artifacts', appId, 'public', 'data', 'groups', g.id), await buildPasswordFields(g.password));
+        }
+        await batch.commit();
+      }
+      alert('パスワードの暗号化が完了しました。');
+      onStatusUpdate();
+    } catch (err) { console.error(err); alert('暗号化に失敗しました。Firestoreの書き込み権限を確認してください。'); }
+    finally { setIsMigratingPasswords(false); }
+  };
 
   const toggleClosedWeekday = (dayIdx) => {
     setClosedWeekdays(prev => prev.includes(dayIdx) ? prev.filter(d => d !== dayIdx) : [...prev, dayIdx].sort());
@@ -2505,6 +2579,123 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
     const rows = filteredAndSortedReservations.map(r => [ r.status==='cancelled'?'キャンセル':'有効', r.date||'-', r.startTime||'-', r.endTime||'-', r.place||'-', Array.isArray(r.courts)?r.courts.join(' / '):'-', r.name||'-', groups.find(g => g.id === r.groupId)?.authId || r.authId || '-', r.userCount||'-', getCheckInLabel(r, todayStrCsv, groups), (r.actualUserCount != null && r.actualUserCount !== '') ? r.actualUserCount : '-', r.cancelReason||'-' ]);
     const csvContent = "\uFEFF" + [headers, ...rows].map(e=>e.join(",")).join("\n");
     const link = document.createElement("a"); link.href = URL.createObjectURL(new Blob([csvContent], {type:'text/csv;charset=utf-8;'})); link.download = `reservations.csv`; link.click();
+  };
+
+  // ===== 未チェックインの未処理一覧（CheckInApp と同じ項目・同じルールで処理） =====
+  const [checkinConfig, setCheckinConfig] = useState({ trackingStartDate: '2027-02-01', autoPenaltyGraceMinutes: 30 });
+  useEffect(() => {
+    const unsub = onSnapshot(doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'checkin_config'),
+      (snap) => { if (snap.exists()) setCheckinConfig(prev => ({ ...prev, ...snap.data() })); },
+      (err) => console.warn('checkin_config listener error:', err));
+    return () => unsub();
+  }, []);
+  const [selectedNoShowIds, setSelectedNoShowIds] = useState([]);
+  const [isProcessingNoShow, setIsProcessingNoShow] = useState(false);
+  const isSoumuRes = (r) => r.userType === 'soumu' || groups.find(g => g.id === r.groupId)?.type === 'soumu';
+  const unprocessedNoShows = useMemo(() => {
+    const now = new Date();
+    const today = formatDateStr(now);
+    const nowMin = now.getHours() * 60 + now.getMinutes();
+    const tracking = checkinConfig.trackingStartDate || '2027-02-01';
+    const grace = Number(checkinConfig.autoPenaltyGraceMinutes) || 30;
+    return reservations.filter(r => {
+      if (r.status === 'cancelled' || !r.date) return false;
+      if (isSoumuRes(r)) return false;
+      if (r.checkedIn === true || r.noShowProcessed === true) return false;
+      if (r.date < tracking) return false;
+      if (r.date < today) return true;
+      return r.date === today && nowMin >= hmToMinutes(r.endTime) + grace;
+    }).sort((a, b) => String(a.date + a.startTime).localeCompare(String(b.date + b.startTime)));
+  }, [reservations, groups, checkinConfig]);
+  const toggleNoShowSelect = (id) => setSelectedNoShowIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
+  const processNoShows = async (mode, targetIds) => {
+    const targets = unprocessedNoShows.filter(r => targetIds.includes(r.id)).slice(0, 150);
+    if (targets.length === 0) return;
+    const pDays = Number(penaltySettings?.secondPenaltyDays) || 30;
+    // 同じ団体が複数件ある場合も、1件ずつ回数を積み上げる（CheckInApp と同じ計算）
+    const counts = {}; const untils = {}; const summary = [];
+    if (mode === 'penalty') {
+      targets.forEach(r => {
+        const g = groups.find(x => x.id === r.groupId);
+        if (!g) return;
+        if (counts[g.id] === undefined) { counts[g.id] = g.penaltyCount || 0; untils[g.id] = g.penaltyUntil || null; }
+        counts[g.id] += 1;
+        if (counts[g.id] >= 2 && pDays > 0) { const u = new Date(); u.setDate(u.getDate() + pDays); untils[g.id] = u.toISOString(); }
+      });
+      Object.keys(counts).forEach(id => {
+        const g = groups.find(x => x.id === id);
+        summary.push(`・${g.name}：ペナルティ計${counts[id]}回${counts[id] >= 2 ? `（${pDays}日間の予約停止）` : '（注意）'}`);
+      });
+    }
+    const msg = mode === 'penalty'
+      ? `選択した ${targets.length}件 に「未チェックイン・ペナルティ」を付与しますか？\n\n${summary.join('\n')}\n\n※予約停止は予約アプリにすぐ反映されます。`
+      : mode === 'exempt'
+        ? `選択した ${targets.length}件 を「免除（ペナルティなし）」として処理しますか？`
+        : `「${targets[0].name}（${targets[0].date} ${targets[0].startTime}-${targets[0].endTime}）」を来館済み（チェックイン済）に修正しますか？\n※iPadの押し忘れなど、来館が確認できた場合に使います。`;
+    if (!window.confirm(msg)) return;
+    setIsProcessingNoShow(true);
+    try {
+      const batch = writeBatch(db);
+      const nowIso = new Date().toISOString();
+      targets.forEach(r => {
+        const ref = doc(db, 'artifacts', appId, 'public', 'data', 'reservations', r.id);
+        if (mode === 'penalty') batch.update(ref, { checkInStatus: 'no_show_penalized', noShowProcessed: true, noShowPenalizedAt: nowIso, noShowProcessedBy: '予約アプリ管理画面' });
+        else if (mode === 'exempt') batch.update(ref, { checkInStatus: 'exempted', noShowProcessed: true, noShowProcessedBy: '予約アプリ管理画面' });
+        else batch.update(ref, { checkedIn: true, checkedInAt: nowIso, checkInStatus: 'checked_in', noShowProcessed: true, checkedInDevice: '管理者手動確認（予約アプリ）' });
+      });
+      if (mode === 'penalty') {
+        Object.keys(counts).forEach(id => batch.update(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id), { penaltyCount: counts[id], penaltyUntil: untils[id] }));
+      }
+      await batch.commit();
+      setSelectedNoShowIds(prev => prev.filter(id => !targets.some(t => t.id === id)));
+      onStatusUpdate();
+    } catch (err) { console.error(err); alert('処理に失敗しました。'); }
+    finally { setIsProcessingNoShow(false); }
+  };
+
+  // ===== 利用実績レポート（月次CSV） =====
+  const [reportMonth, setReportMonth] = useState(() => formatDateStr(new Date()).substring(0, 7));
+  const monthlyReport = useMemo(() => {
+    const today = formatDateStr(new Date());
+    const tracking = checkinConfig.trackingStartDate || '2027-02-01';
+    const monthRes = reservations.filter(r => String(r.date || '').startsWith(reportMonth));
+    const map = new Map();
+    const blank = (id, g, r) => ({ id, name: g ? g.name : (r.name || '削除済の団体'), authId: g ? g.authId : (r.authId || '-'), type: GROUP_TYPE_LABELS[g ? g.type : r.userType] || '-',
+      count: 0, minutes: 0, weekdayMinutes: 0, holidayMinutes: 0, planned: 0, pastCount: 0, checkedIn: 0, actual: 0, plannedOfChecked: 0,
+      noShowPenalized: 0, noShowExempted: 0, noShowUnprocessed: 0, lateCancel: 0, normalCancel: 0 });
+    monthRes.forEach(r => {
+      const g = groups.find(x => x.id === r.groupId);
+      if (!map.has(r.groupId)) map.set(r.groupId, blank(r.groupId, g, r));
+      const st = map.get(r.groupId);
+      if (r.status === 'cancelled') { if (isQuotaConsuming(r)) st.lateCancel += 1; else st.normalCancel += 1; return; }
+      const mins = calculateDurationMinutes(r.startTime, r.endTime);
+      st.count += 1; st.minutes += mins;
+      if (isWeekendOrHoliday(r.date)) st.holidayMinutes += mins; else st.weekdayMinutes += mins;
+      st.planned += Number(r.userCount) || 0;
+      if (r.date <= today) st.pastCount += 1;
+      if (r.checkedIn) { st.checkedIn += 1; st.actual += Number(r.actualUserCount) || 0; st.plannedOfChecked += Number(r.userCount) || 0; }
+      else if (r.checkInStatus === 'no_show_penalized') st.noShowPenalized += 1;
+      else if (r.checkInStatus === 'exempted') st.noShowExempted += 1;
+      else if (r.date < today && r.date >= tracking && !isSoumuRes(r)) st.noShowUnprocessed += 1;
+    });
+    const rows = Array.from(map.values()).sort((a, b) => b.minutes - a.minutes);
+    const total = rows.reduce((t, r) => { Object.keys(t).forEach(k => { if (typeof t[k] === 'number') t[k] += r[k]; }); return t; }, { ...blank('total', null, { name: '合計' }), name: '合計', authId: '', type: '' });
+    return { rows, total };
+  }, [reservations, groups, reportMonth, checkinConfig]);
+  const pct = (a, b) => b > 0 ? `${Math.round((a / b) * 100)}%` : '-';
+  const exportMonthlyReportCSV = () => {
+    const headers = ['団体名', '団体ID', '区分', '予約件数', '利用時間(h)', 'うち平日(h)', 'うち土日祝(h)', '予約人数合計', 'チェックイン済', '来館率(チェックイン済/利用日経過分)', '実人数合計', '実人数/予約人数(チェックイン分)', '未チェックイン(ペナルティ)', '未チェックイン(免除)', '未チェックイン(未処理)', '当日・無断キャンセル等', '前日まで・免除のキャンセル'];
+    const toRow = (r) => [r.name, r.authId, r.type, r.count, (r.minutes / 60).toFixed(1), (r.weekdayMinutes / 60).toFixed(1), (r.holidayMinutes / 60).toFixed(1), r.planned, r.checkedIn, pct(r.checkedIn, r.pastCount), r.actual, pct(r.actual, r.plannedOfChecked), r.noShowPenalized, r.noShowExempted, r.noShowUnprocessed, r.lateCancel, r.normalCancel];
+    downloadCsv(`利用実績_団体別_${reportMonth}.csv`, headers, [...monthlyReport.rows.map(toRow), toRow(monthlyReport.total)]);
+  };
+  const exportMonthlyDetailCSV = () => {
+    const today = formatDateStr(new Date());
+    const headers = ['利用日', '曜日区分', '開始', '終了', '時間(h)', '場所', 'コート', '団体名', '団体ID', 'ステータス', 'キャンセル理由', '予約人数', 'チェックイン', 'チェックイン時刻', '実人数', '受付端末'];
+    const rows = reservations.filter(r => String(r.date || '').startsWith(reportMonth))
+      .sort((a, b) => String(a.date + a.startTime).localeCompare(String(b.date + b.startTime)))
+      .map(r => [r.date, isWeekendOrHoliday(r.date) ? '土日祝' : '平日', r.startTime, r.endTime, (calculateDurationMinutes(r.startTime, r.endTime) / 60).toFixed(1), r.place || '', Array.isArray(r.courts) ? r.courts.join(' / ') : '', r.name || '', groups.find(g => g.id === r.groupId)?.authId || r.authId || '',
+        r.status === 'cancelled' ? 'キャンセル' : '有効', r.cancelReason || '', r.userCount || '', getCheckInLabel(r, today, groups), r.checkedInAt ? new Date(r.checkedInAt).toLocaleString('ja-JP') : '', (r.actualUserCount != null && r.actualUserCount !== '') ? r.actualUserCount : '', r.checkedInDevice || '']);
+    downloadCsv(`利用実績_明細_${reportMonth}.csv`, headers, rows);
   };
 
   if (showPrintView) return <WeeklyPrintView reservations={reservations} closedDays={closedDays} operatingHours={operatingHours} weekStartStr={printWeekStart} onBack={() => setShowPrintView(false)} />;
@@ -2608,6 +2799,12 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
              <div className="sm:col-span-3"><label className="text-[9px] font-black text-indigo-400">月間利用枠</label><select value={newGroupLimitType} onChange={e=>setNewGroupLimitType(e.target.value)} className="w-full border p-2 rounded-xl bg-white text-sm font-bold"><option value="20">20時間/月 (標準)</option><option value="30">30時間/月 (拡張)</option><option value="unlimited">無制限 (免除)</option></select></div>
              <div className="sm:col-span-12 flex justify-end"><button type="submit" className="bg-indigo-600 text-white px-8 py-2 rounded-xl font-bold text-sm hover:bg-indigo-700 shadow">追加登録</button></div>
           </form>
+          {plainPasswordGroups.length > 0 && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-orange-50 border border-orange-200 p-3 rounded-2xl">
+              <p className="text-xs font-bold text-orange-800">暗号化されていないパスワードが {plainPasswordGroups.length}団体 分残っています（ログイン時に自動で暗号化されます）。</p>
+              <button type="button" disabled={isMigratingPasswords} onClick={migrateAllPasswords} className="bg-orange-600 text-white text-xs font-bold px-4 py-2 rounded-xl hover:bg-orange-700 disabled:bg-gray-300 shrink-0">{isMigratingPasswords ? '暗号化中…' : 'まとめて暗号化する'}</button>
+            </div>
+          )}
           <div className="space-y-4">
             <input type="text" placeholder="団体名/IDで検索..." value={groupSearchTerm} onChange={e => setGroupSearchTerm(e.target.value)} className="w-full p-2.5 border rounded-xl font-bold bg-gray-50/50" />
             <div className="max-h-80 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -2630,7 +2827,7 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
                          <span onClick={() => toggleLimitType(g.id, lType)} className={`text-[9px] font-black px-1.5 py-0.5 rounded border cursor-pointer hover:brightness-95 ${limitBadge.cls}`} title="クリックで利用枠を切替">{limitBadge.text}</span>
                        </div>
                        <div className="mt-1 flex justify-between items-center bg-gray-50 border rounded p-1">
-                          <span className="text-[9px] truncate">PASS: <span className="font-mono">{g.password || 'kaiteki-user'}</span></span><button onClick={()=>updateGroupPassword(g.id, g.password, g.name)} className="text-[9px] text-blue-600 font-bold shrink-0 ml-1">変更</button>
+                          <span className={`text-[9px] truncate ${g.passwordHash ? 'text-gray-600' : 'text-orange-600'}`}>PASS: {getPasswordStatusLabel(g)}</span><button onClick={()=>updateGroupPassword(g.id, null, g.name)} className="text-[9px] text-blue-600 font-bold shrink-0 ml-1">変更</button>
                        </div>
                      </div>
                      <div className="flex flex-col gap-1 ml-1 items-end shrink-0">
@@ -2776,6 +2973,68 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
         </div>
       </div>
       
+      {/* 未チェックインの未処理一覧 */}
+      <section className="mt-12 bg-white p-6 rounded-[2rem] border-2 border-orange-100 shadow-xl space-y-4">
+        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
+          <h3 className="font-bold text-lg flex items-center text-orange-900"><AlertTriangle className="w-5 h-5 mr-2 text-orange-500" /> 未チェックインの未処理一覧（{unprocessedNoShows.length}件）</h3>
+          <p className="text-[10px] font-bold text-gray-500">対象：{checkinConfig.trackingStartDate || '2027-02-01'} 以降の予約で、終了＋{Number(checkinConfig.autoPenaltyGraceMinutes) || 30}分を過ぎても受付がなく、ペナルティ・免除のどちらも処理されていないもの（総務の予約は除く）</p>
+        </div>
+        {unprocessedNoShows.length === 0 ? <p className="text-center text-gray-400 py-4 font-bold text-sm">未処理の予約はありません</p> : (
+          <>
+            <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
+              <button type="button" onClick={() => setSelectedNoShowIds(selectedNoShowIds.length === unprocessedNoShows.length ? [] : unprocessedNoShows.map(r => r.id))} className="bg-white border border-orange-200 text-orange-700 px-3 py-1.5 rounded-lg hover:bg-orange-50">{selectedNoShowIds.length === unprocessedNoShows.length ? '選択解除' : 'すべて選択'}</button>
+              <span className="text-gray-500">{selectedNoShowIds.length}件 選択中</span>
+              <div className="ml-auto flex gap-2">
+                <button type="button" disabled={selectedNoShowIds.length === 0 || isProcessingNoShow} onClick={() => processNoShows('exempt', selectedNoShowIds)} className="bg-slate-700 text-white px-3 py-1.5 rounded-lg hover:bg-slate-800 disabled:bg-gray-300">選択分を免除</button>
+                <button type="button" disabled={selectedNoShowIds.length === 0 || isProcessingNoShow} onClick={() => processNoShows('penalty', selectedNoShowIds)} className="bg-red-600 text-white px-3 py-1.5 rounded-lg hover:bg-red-700 disabled:bg-gray-300">選択分にペナルティ付与</button>
+              </div>
+            </div>
+            <div className="max-h-72 overflow-y-auto space-y-2">
+              {unprocessedNoShows.map(r => (
+                <div key={r.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-orange-50/60 p-3 rounded-xl border border-orange-100 text-xs">
+                  <label className="flex items-center gap-2 cursor-pointer min-w-0">
+                    <input type="checkbox" checked={selectedNoShowIds.includes(r.id)} onChange={() => toggleNoShowSelect(r.id)} className="accent-orange-600" />
+                    <span className="font-bold text-gray-800 truncate">{r.date} {r.startTime}-{r.endTime}　{r.name}（ID: {groups.find(g => g.id === r.groupId)?.authId || r.authId || '-'}）　{r.place}</span>
+                  </label>
+                  <div className="flex gap-1.5 shrink-0">
+                    <button type="button" disabled={isProcessingNoShow} onClick={() => processNoShows('checkin', [r.id])} className="bg-white border border-green-300 text-green-700 font-bold px-2.5 py-1 rounded-lg hover:bg-green-50">来館済に修正</button>
+                    <button type="button" disabled={isProcessingNoShow} onClick={() => processNoShows('exempt', [r.id])} className="bg-white border border-slate-300 text-slate-700 font-bold px-2.5 py-1 rounded-lg hover:bg-slate-50">免除</button>
+                    <button type="button" disabled={isProcessingNoShow} onClick={() => processNoShows('penalty', [r.id])} className="bg-white border border-red-300 text-red-600 font-bold px-2.5 py-1 rounded-lg hover:bg-red-50">ペナルティ</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+      </section>
+
+      {/* 利用実績レポート（月次） */}
+      <section className="mt-12 bg-white p-6 rounded-[2rem] border-2 border-emerald-100 shadow-xl space-y-4">
+        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+          <h3 className="font-bold text-lg flex items-center text-emerald-900"><BarChart3 className="w-5 h-5 mr-2 text-emerald-500" /> 利用実績レポート（月次）</h3>
+          <div className="flex flex-wrap gap-2 items-center">
+            <input type="month" value={reportMonth} onChange={e => e.target.value && setReportMonth(e.target.value)} className="border-2 border-emerald-100 p-2 rounded-xl font-bold text-sm" />
+            <button type="button" onClick={exportMonthlyReportCSV} className="flex items-center gap-1.5 bg-emerald-600 text-white px-4 py-2 rounded-xl font-bold text-sm hover:bg-emerald-700 shadow"><Download className="w-4 h-4" />団体別CSV</button>
+            <button type="button" onClick={exportMonthlyDetailCSV} className="flex items-center gap-1.5 bg-white border-2 border-emerald-200 text-emerald-700 px-4 py-2 rounded-xl font-bold text-sm hover:bg-emerald-50"><Download className="w-4 h-4" />明細CSV</button>
+          </div>
+        </div>
+        {(() => { const t = monthlyReport.total; return (
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-center">
+            {[
+              ['予約件数', `${t.count}件`],
+              ['利用時間', `${(t.minutes / 60).toFixed(1)}h`],
+              ['来館率', pct(t.checkedIn, t.pastCount)],
+              ['実人数／予約人数', pct(t.actual, t.plannedOfChecked)],
+              ['未チェックイン', `${t.noShowPenalized + t.noShowExempted + t.noShowUnprocessed}件`],
+              ['当日・無断キャンセル等', `${t.lateCancel}件`],
+            ].map(([label, val]) => (
+              <div key={label} className="bg-emerald-50/60 border border-emerald-100 rounded-2xl p-3"><p className="text-[10px] font-bold text-emerald-700">{label}</p><p className="text-lg font-black text-gray-800">{val}</p></div>
+            ))}
+          </div>
+        ); })()}
+        <p className="text-[10px] font-bold text-gray-400">※来館率＝チェックイン済 ÷ 利用日が今日以前の有効な予約。実人数／予約人数はチェックイン済の予約のみで計算。対象は {monthlyReport.rows.length}団体。</p>
+      </section>
+
       {/* 🟡④ 全予約リスト（月別フィルター復元） */}
       <section className="mt-12">
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-4 gap-2">
@@ -3281,7 +3540,7 @@ function RulesView({ operatingHours, penaltySettings }) {
                 <div className="text-red-600 font-black mb-1 border-b border-red-100 pb-1">■ ペナルティ対象</div>
                 <p>・当日キャンセル・無断キャンセル</p>
                 <p>・当日の受付iPadでの未チェックイン（予約終了時刻を過ぎても受付がない場合）</p>
-                <p className="text-[10px] text-gray-500 leading-relaxed mt-1">※前日までのキャンセルは対象外です（利用枠も戻ります）。<br />※予約後1時間以内の取り消しであればペナルティは課されません。</p>
+                <p className="text-[10px] text-gray-500 leading-relaxed mt-1">※前日までのキャンセルは対象外です{ENFORCE_MONTHLY_QUOTA ? '（利用枠も戻ります）' : ''}。<br />※予約後1時間以内の取り消しであればペナルティは課されません。</p>
               </div>
               <div className="bg-white p-4 rounded-2xl border border-red-100 text-xs font-bold text-gray-700 space-y-2">
                 <div className="text-red-600 font-black mb-1 border-b border-red-100 pb-1">■ ペナルティ内容</div>
