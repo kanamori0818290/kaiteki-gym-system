@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken, signInWithEmailAndPassword, signOut } from 'firebase/auth';
-import { getFirestore, collection, addDoc, onSnapshot, deleteDoc, doc, updateDoc, writeBatch, setDoc, deleteField } from 'firebase/firestore';
+import { getFirestore, collection, addDoc, onSnapshot, deleteDoc, doc, updateDoc, writeBatch, setDoc, deleteField, runTransaction } from 'firebase/firestore';
 
 // --- アイコン設定 (FontAwesome) ---
 const Calendar = ({className}) => <i className={`fas fa-calendar-alt ${className||''}`}></i>;
@@ -220,6 +220,40 @@ const downloadCsv = (filename, headers, rows) => {
   const csv = '\uFEFF' + [headers, ...rows].map(r => r.map(csvCell).join(',')).join('\r\n');
   const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' })); link.download = filename; link.click();
 };
+// --- ペナルティ・チェックイン処理（トランザクションで最新の値を読み直してから書き込む） ---
+// 団体のペナルティ回数を addCount 回分ふやす（2回目以降は停止期間を設定）。CheckInApp と同じ計算。
+const addGroupPenaltyInTx = async (tx, groupId, addCount, secondPenaltyDays) => {
+  if (!groupId || addCount <= 0) return null;
+  const gRef = doc(db, 'artifacts', appId, 'public', 'data', 'groups', groupId);
+  const gSnap = await tx.get(gRef);
+  if (!gSnap.exists()) return null;
+  const g = gSnap.data();
+  const nextCount = (Number(g.penaltyCount) || 0) + addCount;
+  const pDays = Number(secondPenaltyDays) || 30;
+  let pUntil = g.penaltyUntil || null;
+  if (nextCount >= 2 && pDays > 0) { const u = new Date(); u.setDate(u.getDate() + pDays); pUntil = u.toISOString(); }
+  return () => tx.update(gRef, { penaltyCount: nextCount, penaltyUntil: pUntil });
+};
+const addGroupPenaltyTx = (groupId, addCount, secondPenaltyDays) => runTransaction(db, async (tx) => {
+  const write = await addGroupPenaltyInTx(tx, groupId, addCount, secondPenaltyDays);
+  if (write) write();
+});
+// 未チェックイン予約の処理（mode: 'penalty' | 'exempt' | 'checkin'）。処理済み・チェックイン済みなら何もしない。
+const processNoShowTx = (reservationId, groupId, mode, secondPenaltyDays) => runTransaction(db, async (tx) => {
+  const rRef = doc(db, 'artifacts', appId, 'public', 'data', 'reservations', reservationId);
+  const rSnap = await tx.get(rRef);
+  if (!rSnap.exists()) return 'skipped';
+  const r = rSnap.data();
+  if (r.status === 'cancelled' || r.checkedIn === true || r.noShowProcessed === true) return 'skipped';
+  // 読み取りはすべて書き込みより先に行う（Firestoreトランザクションの決まり）
+  const writeGroup = mode === 'penalty' ? await addGroupPenaltyInTx(tx, groupId, 1, secondPenaltyDays) : null;
+  const nowIso = new Date().toISOString();
+  if (mode === 'penalty') tx.update(rRef, { checkInStatus: 'no_show_penalized', noShowProcessed: true, noShowPenalizedAt: nowIso, noShowProcessedBy: '予約アプリ管理画面' });
+  else if (mode === 'exempt') tx.update(rRef, { checkInStatus: 'exempted', noShowProcessed: true, noShowProcessedBy: '予約アプリ管理画面' });
+  else tx.update(rRef, { checkedIn: true, checkedInAt: nowIso, checkInStatus: 'checked_in', noShowProcessed: true, checkedInDevice: '管理者手動確認（予約アプリ）' });
+  if (writeGroup) writeGroup();
+  return 'applied';
+});
 const hmToMinutes = (t) => { const [h, m] = String(t || '0:0').split(':').map(Number); return (h || 0) * 60 + (m || 0); };
 
 // 時刻（HH:MM）に分を加算するヘルパー
@@ -1147,39 +1181,26 @@ export default function App() {
         if (!window.confirm("【警告：ペナルティ対象期間のキャンセルです】\n\nこの予約を取り消しますか？")) return;
         isExemptChecked = window.confirm("このキャンセルを災害等による「特例免除（ペナルティなし・枠戻し）」扱いにしますか？\n\n・「OK」を選ぶと免除されます\n・「キャンセル」を選ぶとペナルティが付与されます");
       } else {
-        if (!window.confirm("【警告：ペナルティ対象のキャンセルです】\n\nこのキャンセルは当日・無断キャンセルのため、ペナルティ（予約停止）および月間枠消費の対象となります。\n本当にキャンセルを実行しますか？")) return;
+        if (!window.confirm(`【警告：ペナルティ対象のキャンセルです】\n\nこのキャンセルは当日・無断キャンセルのため、ペナルティ（予約停止）${ENFORCE_MONTHLY_QUOTA ? 'および月間枠消費' : ''}の対象となります。\n本当にキャンセルを実行しますか？`)) return;
       }
     } else {
       if (!window.confirm(`【${targetRes.name}】の予約を取り消しますか？\n${ENFORCE_MONTHLY_QUOTA ? '（※前日までの通常キャンセルのため、月間利用枠は戻ります）' : ''}`)) return;
     }
 
     try {
-      const batch = writeBatch(db);
       const resRef = doc(db, 'artifacts', appId, 'public', 'data', 'reservations', targetRes.id);
       const returnQuota = !willPenalty || isExemptChecked;
       const reason = isExemptChecked
         ? '災害等による特例免除'
         : (!willPenalty ? '前日までの通常キャンセル' : '当日キャンセル(カレンダーから)');
-
-      batch.update(resRef, { status: 'cancelled', cancelReason: reason, quotaReturned: returnQuota });
-
-      if (willPenalty && !isExemptChecked) {
-        const targetGroup = groups.find(g => g.id === targetRes.groupId);
-        if (targetGroup) {
-          const groupRef = doc(db, 'artifacts', appId, 'public', 'data', 'groups', targetGroup.id);
-          const currentCount = targetGroup.penaltyCount || 0;
-          const newCount = currentCount + 1;
-          let pDays = newCount === 1 ? 0 : (penaltySettings.secondPenaltyDays || 30);
-          let pUntil = targetGroup.penaltyUntil || null;
-          if (pDays > 0) {
-            const untilDate = new Date();
-            untilDate.setDate(untilDate.getDate() + pDays);
-            pUntil = untilDate.toISOString();
-          }
-          batch.update(groupRef, { penaltyCount: newCount, penaltyUntil: pUntil });
-        }
-      }
-      await batch.commit();
+      // 予約の取消と団体のペナルティ加算を1回の処理で行う（団体の回数は最新値から +1）
+      await runTransaction(db, async (tx) => {
+        const rSnap = await tx.get(resRef);
+        if (!rSnap.exists() || rSnap.data().status === 'cancelled') return;
+        const writeGroup = (willPenalty && !isExemptChecked) ? await addGroupPenaltyInTx(tx, targetRes.groupId, 1, penaltySettings.secondPenaltyDays) : null;
+        tx.update(resRef, { status: 'cancelled', cancelReason: reason, quotaReturned: returnQuota });
+        if (writeGroup) writeGroup();
+      });
       showToast('予約を取り消しました');
     } catch (err) { alert("削除に失敗しました。"); }
   };
@@ -1783,7 +1804,7 @@ function ReservationForm({ initialDate, reservations, closedDays, operatingHours
       const resCollection = collection(db, 'artifacts', appId, 'public', 'data', 'reservations');
       partitionedDates.valid.forEach(d => {
         batch.set(doc(resCollection), {
-          date: d, userType, groupId: currentGroupId, authId: selectedGroupData?.authId || null, name: groupName, ...formData, 
+          date: d, userType, groupId: currentGroupId, name: groupName, ...formData, 
           place: selectedFacilities.join(', '), courts: selectedFacilities.includes('体育館') ? selectedCourts : null,
           equipment, status: 'approved', createdAt: new Date().toISOString(), userId: user?.uid || 'anonymous', isRecurring: isRecurring
         });
@@ -2120,23 +2141,11 @@ function CancelView({ reservations, groups, penaltySettings, isAdmin, loggedInGr
           batch.update(resRef, { status: 'cancelled', cancelReason: reason, quotaReturned: returnQuota });
         });
 
-        // 最後のチャンクで団体のペナルティを更新
-        if (i + CHUNK_SIZE >= targetList.length && penaltyCountToAdd > 0 && targetGroup) {
-          const groupRef = doc(db, 'artifacts', appId, 'public', 'data', 'groups', targetGroup.id);
-          const currentCount = targetGroup.penaltyCount || 0;
-          const newCount = currentCount + penaltyCountToAdd;
-          let pUntil = targetGroup.penaltyUntil || null;
-          if (newCount >= 2) {
-            const pDays = penaltySettings.secondPenaltyDays || 30;
-            if (pDays > 0) {
-              const d = new Date();
-              d.setDate(d.getDate() + pDays);
-              pUntil = d.toISOString();
-            }
-          }
-          batch.update(groupRef, { penaltyCount: newCount, penaltyUntil: pUntil });
-        }
         await batch.commit();
+      }
+      // 団体のペナルティは最新の回数を読み直してから加算（他の端末・iPadの処理と重なってもずれない）
+      if (penaltyCountToAdd > 0 && targetGroup) {
+        await addGroupPenaltyTx(targetGroup.id, penaltyCountToAdd, penaltySettings.secondPenaltyDays);
       }
       setSelectedIds([]);
       setIsExemptChecked(false);
@@ -2613,14 +2622,13 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
     if (targets.length === 0) return;
     const pDays = Number(penaltySettings?.secondPenaltyDays) || 30;
     // 同じ団体が複数件ある場合も、1件ずつ回数を積み上げる（CheckInApp と同じ計算）
-    const counts = {}; const untils = {}; const summary = [];
+    const counts = {}; const summary = [];
     if (mode === 'penalty') {
       targets.forEach(r => {
         const g = groups.find(x => x.id === r.groupId);
         if (!g) return;
-        if (counts[g.id] === undefined) { counts[g.id] = g.penaltyCount || 0; untils[g.id] = g.penaltyUntil || null; }
+        if (counts[g.id] === undefined) counts[g.id] = g.penaltyCount || 0;
         counts[g.id] += 1;
-        if (counts[g.id] >= 2 && pDays > 0) { const u = new Date(); u.setDate(u.getDate() + pDays); untils[g.id] = u.toISOString(); }
       });
       Object.keys(counts).forEach(id => {
         const g = groups.find(x => x.id === id);
@@ -2635,19 +2643,14 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
     if (!window.confirm(msg)) return;
     setIsProcessingNoShow(true);
     try {
-      const batch = writeBatch(db);
-      const nowIso = new Date().toISOString();
-      targets.forEach(r => {
-        const ref = doc(db, 'artifacts', appId, 'public', 'data', 'reservations', r.id);
-        if (mode === 'penalty') batch.update(ref, { checkInStatus: 'no_show_penalized', noShowProcessed: true, noShowPenalizedAt: nowIso, noShowProcessedBy: '予約アプリ管理画面' });
-        else if (mode === 'exempt') batch.update(ref, { checkInStatus: 'exempted', noShowProcessed: true, noShowProcessedBy: '予約アプリ管理画面' });
-        else batch.update(ref, { checkedIn: true, checkedInAt: nowIso, checkInStatus: 'checked_in', noShowProcessed: true, checkedInDevice: '管理者手動確認（予約アプリ）' });
-      });
-      if (mode === 'penalty') {
-        Object.keys(counts).forEach(id => batch.update(doc(db, 'artifacts', appId, 'public', 'data', 'groups', id), { penaltyCount: counts[id], penaltyUntil: untils[id] }));
+      // 1件ずつ「処理直前に読み直してから」書き込む（CheckInApp の自動処理と重なっても二重に付かない）
+      let skipped = 0;
+      for (const r of targets) {
+        const result = await processNoShowTx(r.id, r.groupId, mode, pDays);
+        if (result === 'skipped') skipped += 1;
       }
-      await batch.commit();
       setSelectedNoShowIds(prev => prev.filter(id => !targets.some(t => t.id === id)));
+      if (skipped > 0) alert(`${skipped}件は、すでにチェックイン済み、または他の端末で処理済みだったためスキップしました。`);
       onStatusUpdate();
     } catch (err) { console.error(err); alert('処理に失敗しました。'); }
     finally { setIsProcessingNoShow(false); }
