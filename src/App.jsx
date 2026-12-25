@@ -221,7 +221,6 @@ const downloadCsv = (filename, headers, rows) => {
   const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' })); link.download = filename; link.click();
 };
 // --- ペナルティ・チェックイン処理（トランザクションで最新の値を読み直してから書き込む） ---
-// 団体のペナルティ回数を addCount 回分ふやす（2回目以降は停止期間を設定）。CheckInApp と同じ計算。
 const addGroupPenaltyInTx = async (tx, groupId, addCount, secondPenaltyDays) => {
   if (!groupId || addCount <= 0) return null;
   const gRef = doc(db, 'artifacts', appId, 'public', 'data', 'groups', groupId);
@@ -238,14 +237,12 @@ const addGroupPenaltyTx = (groupId, addCount, secondPenaltyDays) => runTransacti
   const write = await addGroupPenaltyInTx(tx, groupId, addCount, secondPenaltyDays);
   if (write) write();
 });
-// 未チェックイン予約の処理（mode: 'penalty' | 'exempt' | 'checkin'）。処理済み・チェックイン済みなら何もしない。
 const processNoShowTx = (reservationId, groupId, mode, secondPenaltyDays) => runTransaction(db, async (tx) => {
   const rRef = doc(db, 'artifacts', appId, 'public', 'data', 'reservations', reservationId);
   const rSnap = await tx.get(rRef);
   if (!rSnap.exists()) return 'skipped';
   const r = rSnap.data();
   if (r.status === 'cancelled' || r.checkedIn === true || r.noShowProcessed === true) return 'skipped';
-  // 読み取りはすべて書き込みより先に行う（Firestoreトランザクションの決まり）
   const writeGroup = mode === 'penalty' ? await addGroupPenaltyInTx(tx, groupId, 1, secondPenaltyDays) : null;
   const nowIso = new Date().toISOString();
   if (mode === 'penalty') tx.update(rRef, { checkInStatus: 'no_show_penalized', noShowProcessed: true, noShowPenalizedAt: nowIso, noShowProcessedBy: '予約アプリ管理画面' });
@@ -1193,7 +1190,6 @@ export default function App() {
       const reason = isExemptChecked
         ? '災害等による特例免除'
         : (!willPenalty ? '前日までの通常キャンセル' : '当日キャンセル(カレンダーから)');
-      // 予約の取消と団体のペナルティ加算を1回の処理で行う（団体の回数は最新値から +1）
       await runTransaction(db, async (tx) => {
         const rSnap = await tx.get(resRef);
         if (!rSnap.exists() || rSnap.data().status === 'cancelled') return;
@@ -2143,7 +2139,6 @@ function CancelView({ reservations, groups, penaltySettings, isAdmin, loggedInGr
 
         await batch.commit();
       }
-      // 団体のペナルティは最新の回数を読み直してから加算（他の端末・iPadの処理と重なってもずれない）
       if (penaltyCountToAdd > 0 && targetGroup) {
         await addGroupPenaltyTx(targetGroup.id, penaltyCountToAdd, penaltySettings.secondPenaltyDays);
       }
@@ -2643,7 +2638,6 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
     if (!window.confirm(msg)) return;
     setIsProcessingNoShow(true);
     try {
-      // 1件ずつ「処理直前に読み直してから」書き込む（CheckInApp の自動処理と重なっても二重に付かない）
       let skipped = 0;
       for (const r of targets) {
         const result = await processNoShowTx(r.id, r.groupId, mode, pDays);
@@ -2654,6 +2648,59 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
       onStatusUpdate();
     } catch (err) { console.error(err); alert('処理に失敗しました。'); }
     finally { setIsProcessingNoShow(false); }
+  };
+
+  // ===== 予約の一括取消・削除（団体・期間・曜日・時間で絞り込み） =====
+  const [bulkGroupId, setBulkGroupId] = useState('');
+  const [bulkFrom, setBulkFrom] = useState('');
+  const [bulkTo, setBulkTo] = useState('');
+  const [bulkWeekdays, setBulkWeekdays] = useState([0, 1, 2, 3, 4, 5, 6]);
+  const [bulkStartTime, setBulkStartTime] = useState('');
+  const [bulkOnlyRecurring, setBulkOnlyRecurring] = useState(false);
+  const [bulkExcludeIds, setBulkExcludeIds] = useState([]);
+  const [isBulkProcessing, setIsBulkProcessing] = useState(false);
+  const bulkCandidates = useMemo(() => {
+    if (!bulkGroupId || !bulkFrom) return [];
+    const to = bulkTo || bulkFrom;
+    return reservations.filter(r => {
+      if (r.groupId !== bulkGroupId || r.status === 'cancelled' || !r.date) return false;
+      if (r.date < bulkFrom || r.date > to) return false;
+      const d = parseLocalDate(r.date);
+      if (!d || !bulkWeekdays.includes(d.getDay())) return false;
+      if (bulkStartTime && r.startTime !== bulkStartTime) return false;
+      if (bulkOnlyRecurring && !r.isRecurring && !r.autoBooked) return false;
+      return true;
+    }).sort((a, b) => String(a.date + a.startTime).localeCompare(String(b.date + b.startTime)));
+  }, [reservations, bulkGroupId, bulkFrom, bulkTo, bulkWeekdays, bulkStartTime, bulkOnlyRecurring]);
+  useEffect(() => { setBulkExcludeIds([]); }, [bulkGroupId, bulkFrom, bulkTo, bulkWeekdays, bulkStartTime, bulkOnlyRecurring]);
+  const bulkTargets = bulkCandidates.filter(r => !bulkExcludeIds.includes(r.id));
+  const bulkStartTimeOptions = useMemo(() => Array.from(new Set(reservations.filter(r => r.groupId === bulkGroupId && r.status !== 'cancelled').map(r => r.startTime).filter(Boolean))).sort(), [reservations, bulkGroupId]);
+  const toggleBulkWeekday = (idx) => setBulkWeekdays(prev => prev.includes(idx) ? prev.filter(d => d !== idx) : [...prev, idx].sort());
+  const toggleBulkExclude = (id) => setBulkExcludeIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
+  const runBulkAction = async (mode) => {
+    if (bulkTargets.length === 0) return;
+    const gName = groups.find(g => g.id === bulkGroupId)?.name || '';
+    const preview = bulkTargets.slice(0, 8).map(r => `・${r.date}（${WEEKDAY_LABELS[parseLocalDate(r.date).getDay()]}）${r.startTime}-${r.endTime}`).join('\n') + (bulkTargets.length > 8 ? `\n…ほか ${bulkTargets.length - 8}件` : '');
+    const msg = mode === 'cancel'
+      ? `【${gName}】の予約 ${bulkTargets.length}件 を取り消しますか？\n（管理者による取消：ペナルティなし。必要なら全予約リストから「復元」できます）\n\n${preview}`
+      : `【${gName}】の予約 ${bulkTargets.length}件 を完全に削除しますか？\n※元に戻せません。記録を残したい場合は「取消」を使ってください。\n\n${preview}`;
+    if (!window.confirm(msg)) return;
+    setIsBulkProcessing(true);
+    try {
+      for (let i = 0; i < bulkTargets.length; i += 400) {
+        const batch = writeBatch(db);
+        bulkTargets.slice(i, i + 400).forEach(r => {
+          const ref = doc(db, 'artifacts', appId, 'public', 'data', 'reservations', r.id);
+          if (mode === 'cancel') batch.update(ref, { status: 'cancelled', cancelReason: '管理者一括取消', quotaReturned: true, cancelledAt: new Date().toISOString() });
+          else batch.delete(ref);
+        });
+        await batch.commit();
+      }
+      alert(`${bulkTargets.length}件を${mode === 'cancel' ? '取り消しました' : '削除しました'}。`);
+      setBulkExcludeIds([]);
+      onStatusUpdate();
+    } catch (err) { console.error(err); alert('一括処理に失敗しました。管理者でログインしているか確認してください。'); }
+    finally { setIsBulkProcessing(false); }
   };
 
   // ===== 利用実績レポート（月次CSV） =====
@@ -3036,6 +3083,63 @@ function AdminDashboard({ reservations, closedDays, groups, reports, currentAnno
           </div>
         ); })()}
         <p className="text-[10px] font-bold text-gray-400">※来館率＝チェックイン済 ÷ 利用日が今日以前の有効な予約。実人数／予約人数はチェックイン済の予約のみで計算。対象は {monthlyReport.rows.length}団体。</p>
+      </section>
+
+      {/* 予約の一括取消・削除 */}
+      <section className="mt-12 bg-white p-6 rounded-[2rem] border-2 border-rose-100 shadow-xl space-y-4">
+        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
+          <h3 className="font-bold text-lg flex items-center text-rose-900"><Trash2 className="w-5 h-5 mr-2 text-rose-500" /> 予約の一括取消・削除（定期予約の整理など）</h3>
+          <p className="text-[10px] font-bold text-gray-500">団体・期間・曜日・開始時間で絞り込み、該当する予約をまとめて処理します。</p>
+        </div>
+        <div className="bg-rose-50/50 p-4 rounded-2xl border border-rose-100 space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div><label className="text-[10px] font-bold text-rose-700">団体 *</label>
+              <select value={bulkGroupId} onChange={e => { setBulkGroupId(e.target.value); setBulkStartTime(''); }} className="w-full border p-2 rounded-xl bg-white font-bold text-sm">
+                <option value="">-- 団体を選択 --</option>
+                {groups.map(g => <option key={g.id} value={g.id}>{g.name}（{g.authId}）</option>)}
+              </select></div>
+            <div><label className="text-[10px] font-bold text-rose-700">開始日 *</label><input type="date" value={bulkFrom} onChange={e => setBulkFrom(e.target.value)} className="w-full border p-2 rounded-xl bg-white font-bold text-sm" /></div>
+            <div><label className="text-[10px] font-bold text-rose-700">終了日（空欄で開始日のみ）</label><input type="date" min={bulkFrom || undefined} value={bulkTo} onChange={e => setBulkTo(e.target.value)} className="w-full border p-2 rounded-xl bg-white font-bold text-sm" /></div>
+            <div><label className="text-[10px] font-bold text-rose-700">開始時間（空欄ですべて）</label>
+              <select value={bulkStartTime} onChange={e => setBulkStartTime(e.target.value)} className="w-full border p-2 rounded-xl bg-white font-bold text-sm">
+                <option value="">すべての時間</option>
+                {bulkStartTimeOptions.map(t => <option key={t} value={t}>{t}〜</option>)}
+              </select></div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-rose-100">
+            <span className="text-[10px] font-bold text-rose-700 mr-1">対象曜日</span>
+            {WEEKDAY_LABELS.map((label, idx) => (
+              <button key={idx} type="button" onClick={() => toggleBulkWeekday(idx)} className={`w-9 h-9 rounded-xl font-black text-xs border-2 transition-all ${bulkWeekdays.includes(idx) ? 'bg-rose-600 text-white border-rose-600' : 'bg-white text-gray-400 border-gray-200 hover:border-rose-300'}`}>{label}</button>
+            ))}
+            <button type="button" onClick={() => setBulkWeekdays([0, 1, 2, 3, 4, 5, 6])} className="text-[10px] font-bold bg-white border border-rose-200 text-rose-700 px-2.5 py-1 rounded-lg hover:bg-rose-100">全曜日</button>
+            <label className="flex items-center gap-1.5 text-[11px] font-bold text-rose-800 ml-auto cursor-pointer"><input type="checkbox" checked={bulkOnlyRecurring} onChange={e => setBulkOnlyRecurring(e.target.checked)} className="accent-rose-600" />定期予約・自動予約だけ</label>
+          </div>
+        </div>
+        {!bulkGroupId || !bulkFrom ? (
+          <p className="text-center text-gray-400 py-3 font-bold text-sm">団体と開始日を選ぶと、対象の予約が表示されます</p>
+        ) : bulkCandidates.length === 0 ? (
+          <p className="text-center text-gray-400 py-3 font-bold text-sm">条件に合う予約はありません</p>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
+              <span className="text-rose-800">対象 {bulkTargets.length}件{bulkExcludeIds.length > 0 ? `（${bulkExcludeIds.length}件を除外中）` : ''}</span>
+              <span className="text-[10px] text-gray-400">※チェックを外した予約は対象から除外されます</span>
+              <div className="ml-auto flex gap-2">
+                <button type="button" disabled={bulkTargets.length === 0 || isBulkProcessing} onClick={() => runBulkAction('cancel')} className="bg-yellow-500 text-white px-3 py-1.5 rounded-lg hover:bg-yellow-600 disabled:bg-gray-300">{isBulkProcessing ? '処理中…' : `${bulkTargets.length}件を取消`}</button>
+                <button type="button" disabled={bulkTargets.length === 0 || isBulkProcessing} onClick={() => runBulkAction('delete')} className="bg-red-600 text-white px-3 py-1.5 rounded-lg hover:bg-red-700 disabled:bg-gray-300">{isBulkProcessing ? '処理中…' : `${bulkTargets.length}件を完全削除`}</button>
+              </div>
+            </div>
+            <div className="max-h-64 overflow-y-auto space-y-1.5">
+              {bulkCandidates.map(r => (
+                <label key={r.id} className={`flex items-center gap-2 p-2 rounded-lg border text-xs font-bold cursor-pointer ${bulkExcludeIds.includes(r.id) ? 'bg-gray-50 border-gray-200 text-gray-400' : 'bg-rose-50/60 border-rose-100 text-gray-800'}`}>
+                  <input type="checkbox" checked={!bulkExcludeIds.includes(r.id)} onChange={() => toggleBulkExclude(r.id)} className="accent-rose-600" />
+                  <span>{r.date}（{WEEKDAY_LABELS[parseLocalDate(r.date).getDay()]}）{r.startTime}-{r.endTime}　{r.place} {Array.isArray(r.courts) ? `(${r.courts.join(', ')})` : ''}</span>
+                  {(r.isRecurring || r.autoBooked) && <span className="ml-auto text-[9px] bg-indigo-100 text-indigo-700 px-1.5 py-0.5 rounded">{r.autoBooked ? '自動予約' : '定期'}</span>}
+                </label>
+              ))}
+            </div>
+          </>
+        )}
       </section>
 
       {/* 🟡④ 全予約リスト（月別フィルター復元） */}
